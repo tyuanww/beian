@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { Alert, App, Button, Empty, Input, Modal, Progress, Space, Table, Tag } from "antd";
-import { api, UploadPausedError, type PendingUploadReceipt } from "../api";
+import { api, UploadPausedError, type PendingUploadReceipt, type UploadProgress } from "../api";
 import type { CompressionBatch, CompressionFile } from "../batchTypes";
 import { customerCopy } from "./customerCopy";
-import { COMPRESSION_STATUS_LABEL, creatorLabel } from "../copy/labels";
+import { COMPRESSION_STATUS_LABEL, creatorLabel, UPLOAD_WAITING_COPY } from "../copy/labels";
 import { bytesTooLarge, uploadTooLargeText } from "../uploadLimit";
 
 export const compressionStatus: Record<string, string> = {
@@ -66,12 +66,13 @@ function CompressionNew({ canCreate, canAdmin, receiptId, onOpen, onHistory }: P
   const [pending, setPending] = useState<PendingUploadReceipt[]>([]);
   const [receipt, setReceipt] = useState<PendingUploadReceipt | null>(null);
   const [readyReceipt, setReadyReceipt] = useState<string | null>(null);
-  const [progress, setProgress] = useState<number | null>(null);
+  const [progress, setProgress] = useState<UploadProgress | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const controller = useRef<AbortController | null>(null);
   const clientId = useRef<string>(crypto.randomUUID());
   const alive = useRef(true);
+  const waiting = busy && progress?.phase === "waiting";
   useEffect(() => {
     alive.current = true;
     if (canCreate) void api.uploads().then(rows => {
@@ -85,6 +86,7 @@ function CompressionNew({ canCreate, canAdmin, receiptId, onOpen, onHistory }: P
   }, [canCreate, receiptId]);
   function chooseReceipt(row: PendingUploadReceipt) {
     setReceipt(row); setFiles([]); setReadyReceipt(row.phase === "ready" ? row.id : null); setError(null);
+    setProgress(null);
     clientId.current = row.client_upload_id || crypto.randomUUID();
   }
   function selectFiles(next: File[]) {
@@ -99,7 +101,9 @@ function CompressionNew({ canCreate, canAdmin, receiptId, onOpen, onHistory }: P
   async function start() {
     if (busy || !canCreate) return;
     setBusy(true); setError(null);
-    controller.current = new AbortController();
+    setProgress((current) => current && { ...current, phase: "uploading" });
+    const uploadController = new AbortController();
+    controller.current = uploadController;
     try {
       let id = readyReceipt;
       if (!id) {
@@ -108,7 +112,8 @@ function CompressionNew({ canCreate, canAdmin, receiptId, onOpen, onHistory }: P
         const form = new FormData();
         form.set("purpose", "compression"); form.set("client_upload_id", clientId.current);
         files.forEach((file, i) => form.set(`asset${i + 1}`, file));
-        const upload = await api.stageUpload(form, event => { if (alive.current) setProgress(event.pct); }, controller.current.signal);
+        const upload = await api.stageUpload(form, event => { if (alive.current) setProgress(event); }, uploadController.signal);
+        if (uploadController.signal.aborted) return;
         id = upload.receipt;
         if (alive.current) setReadyReceipt(id);
       }
@@ -134,9 +139,11 @@ function CompressionNew({ canCreate, canAdmin, receiptId, onOpen, onHistory }: P
         <input aria-label="选择压缩文件" type="file" multiple accept=".pdf,.jpg,.jpeg,.png,.webp" disabled={busy || !canCreate || Boolean(readyReceipt)} onChange={event => selectFiles(Array.from(event.target.files || []))} />
       </label>
       {files.length || receipt ? <ul className="compression-file-list">{(files.length ? files.map(file => ({ name: file.name, bytes: file.size })) : receipt!.files).map((file, i) => <li key={i}><span>{file.name}</span><span>{displayBytes(file.bytes)}</span></li>)}</ul> : null}
-      {progress !== null ? <Progress percent={progress} status={busy ? "active" : error ? "exception" : "normal"} format={percent => `${percent}% 已上传`} /> : null}
+      {waiting ? <p className="page-lead" role="status">{UPLOAD_WAITING_COPY.label}，{UPLOAD_WAITING_COPY.detail}</p> : null}
+      {progress ? <Progress percent={progress.pct} status={busy && !waiting ? "active" : error ? "exception" : "normal"} format={percent => `${percent}% 已上传`} /> : null}
       <Alert type="info" showIcon title="PDF 自动压到 10 MB 内。" description="保留页面、文字和公章。" />
-      <Space wrap className="batch-actions"><Button type="primary" size="large" loading={busy} disabled={!canCreate || (!readyReceipt && !files.length)} onClick={() => void start()}>{readyReceipt ? "开始压缩" : error && files.length ? "继续压缩" : "上传并压缩"}</Button>
+      <Space wrap className="batch-actions"><Button type="primary" size="large" loading={busy} disabled={busy || !canCreate || (!readyReceipt && !files.length)} onClick={() => void start()}>{waiting ? UPLOAD_WAITING_COPY.label : readyReceipt ? "开始压缩" : error && files.length ? "继续压缩" : "上传并压缩"}</Button>
+        {waiting ? <Button onClick={() => controller.current?.abort()}>取消等待</Button> : null}
         {(receipt || readyReceipt) && !busy ? <Button onClick={() => { setReceipt(null); setReadyReceipt(null); setFiles([]); setError(null); setProgress(null); clientId.current = crypto.randomUUID(); }}>新建压缩</Button> : null}
       </Space>
     </div>

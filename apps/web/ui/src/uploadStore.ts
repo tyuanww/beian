@@ -9,10 +9,11 @@ import {
   type UploadReceipt,
 } from "./api";
 import { bytesTooLarge, uploadTooLargeText } from "./uploadLimit";
+import { UPLOAD_WAITING_COPY, uploadPausedLine } from "./copy/labels";
 
 export type UploadKind = "compare" | "mockup";
 export type UploadField = "excel" | "pdf" | "ai";
-export type UploadPhase = "draft" | "uploading" | "retrying" | "confirming" | "paused" | "ready" | "failed";
+export type UploadPhase = NonNullable<UploadProgress["phase"]> | "draft" | "paused" | "ready" | "failed";
 
 export type UploadFile = {
   field: UploadField;
@@ -132,10 +133,10 @@ function storedSnapshot(kind: UploadKind, value: unknown): UploadSnapshot | null
   const ready = raw.phase === "ready" && typeof raw.receipt === "string";
   const recoverable =
     raw.recoverable === true ||
-    (raw.recoverable !== false && ["uploading", "retrying", "confirming", "paused"].includes(raw.phase || ""));
+    (raw.recoverable !== false && (uploadIsBusy(raw) || raw.phase === "paused"));
   const deterministicFailure = raw.phase === "failed" && !recoverable;
   const hasServerUpload = typeof raw.uploadId === "string";
-  const paused = raw.phase === "paused" || hasServerUpload;
+  const paused = raw.phase === "paused" || raw.phase === "waiting" || hasServerUpload;
   const phase: UploadPhase = ready
     ? "ready"
     : deterministicFailure
@@ -226,9 +227,10 @@ function saveStoredUploads(
 
 export function uploadPhaseLine(snapshot: UploadSnapshot, readyText: string): string {
   if (snapshot.phase === "confirming") return "文件已传完，服务器正在确认";
+  if (snapshot.phase === "waiting") return `${UPLOAD_WAITING_COPY.label}，${UPLOAD_WAITING_COPY.detail}`;
   if (snapshot.phase === "retrying") return `网络波动，正在第 ${snapshot.retryAttempt || 1} 次重新连接`;
   if (snapshot.phase === "uploading") return "正在上传到服务器";
-  if (snapshot.phase === "paused") return snapshot.error || "上传已暂停，服务器已保存收到的部分";
+  if (snapshot.phase === "paused") return snapshot.error || uploadPausedLine(snapshot.loaded);
   if (snapshot.phase === "ready") return readyText;
   if (snapshot.phase === "failed") return snapshot.error || "上传失败，请重新上传。";
   return "等待选齐文件";
@@ -238,8 +240,9 @@ export function uploadAllowsReadyReceipt(snapshot: UploadSnapshot): boolean {
   return !snapshot.verifyingReselectedFiles && !(snapshot.phase === "failed" && !snapshot.recoverable);
 }
 
-export function uploadIsBusy(snapshot: UploadSnapshot | null): boolean {
-  return snapshot?.phase === "uploading" || snapshot?.phase === "retrying" || snapshot?.phase === "confirming";
+export function uploadIsBusy(snapshot: { phase?: UploadPhase } | null): boolean {
+  const phase = snapshot?.phase;
+  return phase === "uploading" || phase === "waiting" || phase === "retrying" || phase === "confirming";
 }
 
 export function uploadCanRetry(snapshot: UploadSnapshot | null | undefined): boolean {
@@ -313,14 +316,15 @@ export function createUploadStore(
       (progress) => {
         const latest = state[kind];
         if (generation !== runGeneration || !latest || latest.attempt !== attempt) return;
-        const pct = Math.max(0, Math.min(100, Math.round(progress.pct)));
+        const confirmed = latest.uploadId && !progress.uploadId ? latest : progress;
+        const pct = Math.max(0, Math.min(100, Math.round(confirmed.pct)));
         const phase =
           progress.phase || (pct >= 100 ? "confirming" : "uploading");
         publish(kind, {
           ...latest,
           phase,
           pct,
-          loaded: Math.max(0, progress.loaded),
+          loaded: Math.max(0, confirmed.loaded),
           total: Math.max(progress.total, latest.total),
           uploadId: progress.uploadId || latest.uploadId,
           retryAttempt: progress.retryAttempt,
@@ -369,7 +373,9 @@ export function createUploadStore(
         publish(kind, {
           ...latest,
           phase: concurrencyBusy || (interrupted && serverId) ? "paused" : "failed",
-          error: errorMessage(err),
+          error: interrupted && !err.uploadId && serverId
+            ? uploadPausedLine(latest.loaded)
+            : errorMessage(err),
           receipt: undefined,
           uploadId: serverId,
           retryAttempt: undefined,
@@ -442,7 +448,8 @@ export function createUploadStore(
     else byField.delete(field);
     const files = orderedFiles(kind, [...byField.values()]);
     const total = files.reduce((sum, selected) => sum + selected.bytes, 0);
-    const clientUploadId = resuming ? current?.clientUploadId : newClientUploadId(attempt);
+    const previous = resuming ? current : null;
+    const clientUploadId = previous?.clientUploadId ?? newClientUploadId(attempt);
     const base: UploadSnapshot = {
       attempt,
       kind,
@@ -450,11 +457,11 @@ export function createUploadStore(
       files,
       productName: meta.productName ?? current?.productName ?? "",
       packSurface: meta.packSurface ?? current?.packSurface ?? "carton",
-      pct: 0,
-      loaded: 0,
+      pct: previous?.pct ?? 0,
+      loaded: previous?.loaded ?? 0,
       total,
       clientUploadId,
-      uploadId: resuming ? current?.uploadId : undefined,
+      uploadId: previous?.uploadId,
       recoverable: resuming,
       verifyingReselectedFiles: resuming,
       createdAt: new Date().toISOString(),
@@ -469,7 +476,7 @@ export function createUploadStore(
     if (!completeFiles(kind, files)) {
       const waiting = resuming
         ? current?.uploadId
-          ? { ...base, phase: "paused" as const, error: "服务器保留了已上传部分，请重新选择同一文件后继续" }
+          ? { ...base, phase: "paused" as const, error: `${uploadPausedLine(current.loaded)}，请重新选择同一文件继续` }
           : { ...base, phase: "failed" as const, error: "暂时无法确认服务器状态，请重新选择同一组文件后继续" }
         : base;
       publish(kind, waiting);
@@ -539,8 +546,8 @@ export function createUploadStore(
       error:
         receipt.phase === "paused"
           ? completeFiles(kind, current.files)
-            ? (current.phase === "paused" && current.error) || "上传已暂停，服务器已保存收到的部分"
-            : "上传已暂停，服务器已保存收到的部分；请重新选择同一文件继续"
+            ? (current.phase === "paused" && current.loaded === receipt.received && current.error) || uploadPausedLine(receipt.received)
+            : `${uploadPausedLine(receipt.received)}，请重新选择同一文件继续`
           : undefined,
       createdAt: receipt.created_at,
     });
@@ -571,7 +578,7 @@ export function createUploadStore(
       uploadId: receipt.id,
       clientUploadId: receipt.client_upload_id,
       recoverable: receipt.phase === "paused",
-      error: receipt.phase === "paused" ? "上传已暂停，服务器已保存收到的部分；请重新选择同一文件继续" : undefined,
+      error: receipt.phase === "paused" ? `${uploadPausedLine(receipt.received)}，请重新选择同一文件继续` : undefined,
       createdAt: receipt.created_at,
     });
     return true;
@@ -586,12 +593,14 @@ export function createUploadStore(
       publish(kind, {
         ...current,
         attempt: ++sequence,
-        phase: current.uploadId ? "paused" : "failed",
+        phase: current.uploadId || current.phase === "waiting" ? "paused" : "failed",
         retryAttempt: undefined,
         recoverable: true,
         error: current.uploadId
-          ? "上传已暂停，服务器已保存收到的部分"
-          : "暂时无法确认服务器状态，正在按上传标识查找。",
+          ? uploadPausedLine(current.loaded)
+          : current.phase === "waiting"
+            ? "上传已暂停，可继续上传。"
+            : "暂时无法确认服务器状态，正在按上传标识查找。",
       });
     }
   }

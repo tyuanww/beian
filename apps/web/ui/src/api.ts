@@ -5,6 +5,7 @@ import type { StudioDownloadBody } from "./pages/mockupStillDownload";
 import { API_DOWN_LOCAL } from "./apiHint";
 import { describeBrokenApi } from "./authGate";
 import { uploadTooLargeText } from "./uploadLimit";
+import { uploadPausedLine } from "./copy/labels";
 import type { JobErrorCode, ReviewParams } from "../../server/src/reviewCodes.ts";
 import type { HitTextProjection } from "../../server/src/hitText.ts";
 
@@ -220,7 +221,7 @@ export type UploadProgress = {
   pct: number;
   loaded: number;
   total: number;
-  phase?: "uploading" | "retrying" | "confirming";
+  phase?: "uploading" | "waiting" | "retrying" | "confirming";
   retryAttempt?: number;
   uploadId?: string;
 };
@@ -316,6 +317,8 @@ export class UploadPausedError extends ApiError {
 
 const RESUMABLE_CHUNK_BYTES = 1024 * 1024;
 const RESUMABLE_RETRIES = 3;
+const UPLOAD_SLOT_POLL_MS = 5_000;
+const UPLOAD_SLOT_MAX_INTERVAL_MS = 15_000;
 
 type UploadSessionResponse = {
   upload: PendingUploadReceipt;
@@ -337,7 +340,7 @@ function abortError(): ApiError {
 }
 
 function transientUploadFailure(err: unknown): boolean {
-  // 429 是明确的并发或暂存容量拒绝；立即把服务端原因交给用户，不冒充断网。
+  if (err instanceof ApiError && err.status === 530) return true;
   return !(err instanceof ApiError && err.status === 429) && transientApiFailure(err);
 }
 
@@ -363,29 +366,47 @@ async function sha256Hex(buffer: ArrayBuffer): Promise<string> {
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
+type UploadRetryOptions = {
+  onRetry: (attempt: number) => void;
+  waitForSlot: (error: unknown, busyResponseMs: number) => Promise<void>;
+  signal?: AbortSignal;
+  uploadId?: string;
+  confirmedBytes?: number;
+};
+
 async function retryUploadCall<T>(
-  run: (attempt: number) => Promise<T>,
-  onRetry: (attempt: number) => void,
-  signal?: AbortSignal,
-  uploadId?: string,
+  run: (retrying: boolean) => Promise<T>,
+  { onRetry, waitForSlot, signal, uploadId, confirmedBytes = 0 }: UploadRetryOptions,
 ): Promise<T> {
   let lastError: unknown;
-  for (let attempt = 0; attempt <= RESUMABLE_RETRIES; attempt += 1) {
+  let attempt = 0;
+  let retrying = false;
+  let slotPollStartedAt: number | undefined;
+  for (;;) {
     if (signal?.aborted) throw abortError();
     try {
-      return await run(attempt);
+      return await run(retrying);
     } catch (err) {
       lastError = err;
       if (signal?.aborted) throw abortError();
+      retrying = true;
+      if (isUploadConcurrencyBusy(err)) {
+        const busyResponseMs = slotPollStartedAt === undefined ? 0 : performance.now() - slotPollStartedAt;
+        await waitForSlot(err, busyResponseMs);
+        slotPollStartedAt = performance.now();
+        continue;
+      }
+      slotPollStartedAt = undefined;
       if (!transientUploadFailure(err)) throw err;
       if (attempt >= RESUMABLE_RETRIES) break;
       onRetry(attempt + 1);
       await waitForRetry(Math.min(1000 * 2 ** attempt, 8000), signal);
+      attempt += 1;
     }
   }
   const detail = lastError instanceof Error ? lastError.message : "网络连接中断";
   const message = uploadId
-    ? `上传已暂停，服务器已保存收到的部分。网络恢复后点“继续上传”。${detail ? `（${detail}）` : ""}`
+    ? `${uploadPausedLine(confirmedBytes)}。网络恢复后点“继续上传”。${detail ? `（${detail}）` : ""}`
     : `暂时无法确认服务器是否收到这次上传，正在按上传标识查找。${detail ? `（${detail}）` : ""}`;
   throw new UploadPausedError(message, uploadId);
 }
@@ -454,8 +475,23 @@ export async function uploadResumable(
 
   let uploadId: string | undefined;
   let latestProgress = { loaded: 0, total, pct: 0 };
-  const retryNotice = (attempt: number) =>
-    onProgress?.({ ...latestProgress, phase: "retrying", retryAttempt: attempt, uploadId });
+  let slotWaitMs = 0;
+  let slotPollIntervalMs = UPLOAD_SLOT_POLL_MS;
+  const retry: UploadRetryOptions = {
+    signal,
+    onRetry: (attempt) => onProgress?.({ ...latestProgress, phase: "retrying", retryAttempt: attempt, uploadId }),
+    async waitForSlot(error, busyResponseMs) {
+      slotWaitMs += busyResponseMs;
+      const delay = Math.min(slotPollIntervalMs, UPLOAD_TIMEOUT_MS - slotWaitMs);
+      if (delay <= 0) throw error;
+      slotPollIntervalMs = Math.min(slotPollIntervalMs + UPLOAD_SLOT_POLL_MS, UPLOAD_SLOT_MAX_INTERVAL_MS);
+      onProgress?.({ ...latestProgress, phase: "waiting", uploadId });
+      const startedAt = performance.now();
+      await waitForRetry(delay, signal);
+      slotWaitMs += Math.max(delay, performance.now() - startedAt);
+      if (slotWaitMs >= UPLOAD_TIMEOUT_MS) throw error;
+    },
+  };
   const startBody = {
     client_upload_id: input.clientUploadId,
     ...(input.purpose ? { purpose: input.purpose } : {}),
@@ -473,7 +509,7 @@ export async function uploadResumable(
     body: JSON.stringify(startBody),
     signal,
   });
-  const started = await retryUploadCall(startSession, retryNotice, signal);
+  const started = await retryUploadCall(startSession, retry);
   let session = started.upload;
   const verifyPrefix = started.prefix_verification === true;
   uploadId = session.id;
@@ -497,8 +533,8 @@ export async function uploadResumable(
       const sha256 = await sha256Hex(buffer);
       const digestOnly = verifyPrefix && checkingPrefix;
       const response = await retryUploadCall(
-        async (attempt): Promise<UploadSessionResponse> => {
-          if (attempt > 0 && verifyPrefix && !digestOnly) {
+        async (retrying): Promise<UploadSessionResponse> => {
+          if (retrying && verifyPrefix && !digestOnly) {
             const uploads = await uploadStep<PendingUploadReceipt[]>("/api/uploads", { signal, cache: "no-store" });
             const upload = uploads.find((item) => item.id === uploadId);
             if (!upload) throw new ApiError(404, "上传会话已过期，请重新选择文件");
@@ -516,9 +552,7 @@ export async function uploadResumable(
             signal,
           });
         },
-        retryNotice,
-        signal,
-        uploadId,
+        { ...retry, uploadId, confirmedBytes: latestProgress.loaded },
       );
       session = response.upload;
       confirmed = confirmedFileBytes(session, selected);
@@ -544,9 +578,7 @@ export async function uploadResumable(
           body: JSON.stringify({}),
           signal,
         }),
-      retryNotice,
-      signal,
-      uploadId,
+      { ...retry, uploadId, confirmedBytes: latestProgress.loaded },
     )
   ).upload;
   return uploadReceipt(session);

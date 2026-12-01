@@ -29,6 +29,17 @@ export const WAIT_TITLE: Record<WaitKind, string> = {
   mockup: "生成中",
 };
 
+export function uploadPausedLine(confirmedBytes: number): string {
+  return confirmedBytes > 0
+    ? "上传已暂停，服务器已保存确认的分片"
+    : "上传已暂停，服务器尚未确认收到分片";
+}
+
+export const UPLOAD_WAITING_COPY = {
+  label: "等待上传通道",
+  detail: "空闲后自动继续",
+};
+
 /**
  * 飞书登录失败页（拒绝页）的标题与兜底原因；key 是服务端回跳 URL 里的 `feishu_error` 码，
  * Record 按前端 `FeishuErrorCode` 穷尽：前端联合类型里加了码而这里不补会类型报错。

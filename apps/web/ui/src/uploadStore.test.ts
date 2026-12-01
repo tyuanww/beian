@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { ApiError, UploadPausedError, type UploadProgress, type UploadReceipt } from "./api.js";
-import { createUploadStore, uploadCanRetry, uploadPhaseLine, type UploadTransport } from "./uploadStore.js";
+import { ApiError, UploadPausedError, type PendingUploadReceipt, type UploadProgress, type UploadReceipt } from "./api.js";
+import { createUploadStore, uploadCanRetry, uploadIsBusy, uploadPhaseLine, type UploadTransport } from "./uploadStore.js";
 import { UPLOAD_TOO_LARGE } from "./uploadLimit.js";
 
 type PendingCall = {
@@ -156,6 +156,31 @@ describe("uploadStore", () => {
     store.retry("mockup");
     assert.equal(fake.calls.length, 2);
     assert.equal(store.get("mockup")?.phase, "uploading");
+  });
+
+  it("等待上传通道时保留文件，整页离开后重选原稿沿用上传身份", () => {
+    const storage = memoryStorage();
+    const fake = controlledTransport();
+    const owner = "ou_waiting_for_slot";
+    const store = createUploadStore(fake.transport, async () => undefined, storage, owner);
+    const selected = ai();
+    store.replaceFile("mockup", "ai", selected);
+    fake.calls[0]?.progress?.({ pct: 0, loaded: 0, total: 2, phase: "waiting" });
+    const waiting = store.get("mockup");
+    assert.ok(waiting);
+    assert.equal(waiting.files[0]?.file, selected);
+    assert.equal(uploadIsBusy(waiting), true);
+    assert.equal(uploadCanRetry(waiting), false);
+    assert.equal(uploadPhaseLine(waiting, ""), "等待上传通道，空闲后自动继续");
+    store.abortAll();
+    assert.equal(fake.calls[0]?.signal?.aborted, true);
+
+    const resumedTransport = controlledTransport();
+    const resumed = createUploadStore(resumedTransport.transport, async () => undefined, storage, owner);
+    assert.equal(resumed.get("mockup")?.phase, "paused");
+    assert.match(resumed.get("mockup")?.error || "", /重新选择同一文件/);
+    resumed.replaceFile("mockup", "ai", selected);
+    assert.equal(resumedTransport.calls[0]?.form.get("client_upload_id"), waiting.clientUploadId);
   });
 
   it("并发占满前后暂停，手动继续沿用文件、上传身份和确认进度", async () => {
@@ -316,6 +341,88 @@ describe("uploadStore", () => {
 
     store.clear("mockup", "112233445566");
     assert.equal(store.get("mockup"), null);
+  });
+
+  it("重选原稿后，等候或重连时保留服务器上次确认的字节数", async () => {
+    const file = ai();
+    const fake = controlledTransport();
+    const store = createUploadStore(fake.transport);
+    const receipt: PendingUploadReceipt = {
+      id: "112233445566",
+      client_upload_id: "client-last-confirmed",
+      kind: "mockup",
+      phase: "paused",
+      files: [{ field: "ai", name: file.name, bytes: file.size, received: 1, last_modified: file.lastModified }],
+      bytes: file.size,
+      received: 1,
+      created_at: "2026-12-01T08:00:00.000Z",
+    };
+    store.restore("mockup", receipt);
+
+    assert.equal(store.replaceFile("mockup", "ai", file).loaded, 1);
+    for (const phase of ["waiting", "retrying"] as const) {
+      fake.calls[0]?.progress?.({ pct: 0, loaded: 0, total: file.size, phase });
+      assert.equal(store.get("mockup")?.loaded, 1);
+      assert.equal(store.get("mockup")?.pct, 50);
+    }
+    fake.calls[0]?.reject(new UploadPausedError("暂时无法确认服务器是否收到这次上传"));
+    await flush();
+
+    let resumed = store.get("mockup");
+    assert.equal(resumed?.phase, "paused");
+    assert.equal(resumed?.uploadId, receipt.id);
+    assert.equal(resumed?.loaded, 1);
+    assert.match(resumed.error || "", /服务器已保存确认的分片/);
+
+    store.retry("mockup");
+    fake.calls[1]?.progress?.({ pct: 0, loaded: 0, total: file.size, uploadId: receipt.id });
+    resumed = store.get("mockup");
+    assert.equal(resumed?.loaded, 0);
+  });
+
+  it("审稿重选第一份原稿时保留这组文件的已确认进度", () => {
+    const excel = new File(["excel"], "确认单.xlsx");
+    const pdf = new File(["pdf"], "包装稿.pdf");
+    const fake = controlledTransport();
+    const store = createUploadStore(fake.transport);
+    store.restore("compare", {
+      id: "112233445566",
+      client_upload_id: "client-compare-confirmed",
+      kind: "compare",
+      phase: "paused",
+      files: [
+        { field: "excel", name: excel.name, bytes: excel.size, received: 3, last_modified: excel.lastModified },
+        { field: "pdf", name: pdf.name, bytes: pdf.size, received: 1, last_modified: pdf.lastModified },
+      ],
+      bytes: excel.size + pdf.size,
+      received: 4,
+      created_at: "2026-12-01T08:00:00.000Z",
+    });
+
+    const restored = store.replaceFile("compare", "excel", excel);
+    assert.equal(restored.phase, "paused");
+    assert.equal(restored.loaded, 4);
+    assert.equal(restored.pct, 50);
+    assert.match(restored.error || "", /重新选择同一文件/);
+    assert.equal(fake.calls.length, 0);
+  });
+
+  it("重开 0 B 会话时明确显示服务器确认量，轮询后仍可重选同一份文件", () => {
+    const file = ai();
+    const store = createUploadStore(controlledTransport().transport);
+    const receipt: PendingUploadReceipt = {
+      id: "112233445566",
+      client_upload_id: "client-zero-confirmed",
+      kind: "mockup",
+      phase: "paused",
+      files: [{ field: "ai", name: file.name, bytes: file.size, received: 0 }],
+      bytes: file.size,
+      received: 0,
+      created_at: "2026-12-01T08:00:00.000Z",
+    };
+    assert.equal(store.restore("mockup", receipt), true);
+    assert.equal(store.recover("mockup", receipt), true);
+    assert.match(uploadPhaseLine(store.get("mockup")!, ""), /服务器尚未确认收到分片.*重新选择同一文件/);
   });
 
   it("整页刷新恢复部分会话后，轮询不会覆盖重选同一文件的指引", () => {

@@ -1755,6 +1755,7 @@ html[data-theme="dark"] .apple-slider::-moz-range-thumb {
 }
 
 .upload-progress-slot.is-paused,
+.upload-progress-slot.is-waiting,
 .upload-progress-slot.is-retrying {
   border-color: color-mix(in srgb, #d48806 46%, var(--line));
   background: color-mix(in srgb, #d48806 12%, var(--surface));

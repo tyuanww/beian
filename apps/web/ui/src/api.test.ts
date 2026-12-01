@@ -342,7 +342,55 @@ describe("resumable upload", () => {
     }
   });
 
-  it("surfaces a 429 upload-slot refusal immediately without retrying it as network loss", async () => {
+  it("waits for an occupied upload slot and resumes with the same file and upload identity", async ({ mock }) => {
+    const file = new File(["ai"], "third.ai");
+    const fd = new FormData();
+    fd.set("client_upload_id", "client-third-upload");
+    fd.set("file", file);
+    const upload = (phase: "paused" | "ready", received: number) => ({
+      id: "445566778899", phase, bytes: file.size, received,
+      files: [{ field: "ai", name: file.name, bytes: file.size, received }],
+    });
+    const phases: (string | undefined)[] = [];
+    let starts = 0;
+    let filePuts = 0;
+    const timers: number[] = [];
+    mock.method(globalThis, "setTimeout", (callback: () => void, delay: number) => {
+      timers.push(delay);
+      if (delay === 5_000) queueMicrotask(callback);
+      return 1;
+    });
+    mock.method(globalThis, "clearTimeout", () => undefined);
+    mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
+      if (path === "/api/uploads/sessions") {
+        starts += 1;
+        const body = JSON.parse(String(init.body));
+        assert.equal(body.client_upload_id, "client-third-upload");
+        assert.equal(body.files[0].name, file.name);
+        if (starts === 1) {
+          return Response.json({ code: "upload_concurrency_busy", detail: "同时最多上传 2 份" }, { status: 429 });
+        }
+        return Response.json({ upload: upload("paused", 0), prefix_verification: true });
+      }
+      if (init.method === "PUT") {
+        filePuts += 1;
+        assert.ok(init.body instanceof ArrayBuffer);
+        assert.equal(init.body.byteLength, file.size);
+        return Response.json({ upload: upload("paused", file.size) });
+      }
+      assert.match(path, /\/complete$/);
+      return Response.json({ upload: upload("ready", file.size) });
+    });
+
+    const receipt = await uploadResumable(fd, (progress) => phases.push(progress.phase));
+    assert.equal(receipt.receipt, "445566778899");
+    assert.equal(starts, 2);
+    assert.equal(filePuts, 1);
+    assert.equal(timers.filter((delay) => delay === 5_000).length, 1);
+    assert.deepEqual(phases, ["waiting", "uploading", "confirming"]);
+  });
+
+  it("surfaces a 429 without an upload-slot code immediately", async () => {
     const original = globalThis.fetch;
     const fd = new FormData();
     fd.append("client_upload_id", "client-slot-refused");
@@ -367,6 +415,116 @@ describe("resumable upload", () => {
     } finally {
       globalThis.fetch = original;
     }
+  });
+
+  it("backs off within one upload-slot wait budget while retaining all network retries", async ({ mock }) => {
+    const file = new File(["ai"], "box.ai");
+    const fd = new FormData();
+    fd.set("client_upload_id", "client-slow-slots");
+    fd.set("file", file);
+    const upload = {
+      id: "445566778899", phase: "paused", bytes: file.size, received: 0,
+      files: [{ field: "ai", name: file.name, bytes: file.size, received: 0 }],
+    };
+    const busy = () => Response.json({ code: "upload_concurrency_busy", detail: "上传通道已满" }, { status: 429 });
+    const delays: number[] = [];
+    const networkAttempts: number[] = [];
+    let starts = 0;
+    let completes = 0;
+    mock.method(performance, "now", () => 0);
+    mock.method(globalThis, "setTimeout", (callback: () => void, delay: number) => {
+      if (delay < RESUMABLE_STEP_TIMEOUT_MS) {
+        delays.push(delay);
+        queueMicrotask(callback);
+      }
+      return 1;
+    });
+    mock.method(globalThis, "clearTimeout", () => undefined);
+    mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
+      if (path === "/api/uploads/sessions") {
+        starts += 1;
+        if (starts <= 4) return busy();
+        if (starts <= 7) return new Response(null, { status: 530 });
+        return Response.json({ upload, prefix_verification: true });
+      }
+      if (init.method === "PUT") {
+        return Response.json({
+          upload: { ...upload, received: file.size, files: [{ ...upload.files[0], received: file.size }] },
+        });
+      }
+      assert.match(path, /\/complete$/);
+      completes += 1;
+      return busy();
+    });
+
+    await assert.rejects(
+      uploadResumable(fd, (progress) => {
+        if (progress.retryAttempt) networkAttempts.push(progress.retryAttempt);
+      }),
+      (err: unknown) => err instanceof ApiError && err.status === 429 && err.code === "upload_concurrency_busy",
+    );
+    assert.deepEqual(networkAttempts, [1, 2, 3]);
+    assert.deepEqual(delays.slice(0, 7), [5_000, 10_000, 15_000, 15_000, 1_000, 2_000, 4_000]);
+    const slotWaits = delays.filter((delay) => delay >= 5_000);
+    assert.equal(slotWaits.reduce((sum, wait) => sum + wait, 0), UPLOAD_TIMEOUT_MS);
+    assert.ok(slotWaits.every((wait) => wait <= 15_000));
+    assert.equal(starts, 8);
+    assert.equal(completes, slotWaits.length - 4);
+  });
+
+  it("counts slow busy responses against the upload-slot wait budget", async ({ mock }) => {
+    const fd = new FormData();
+    fd.set("client_upload_id", "client-slow-busy-responses");
+    fd.set("file", new File(["ai"], "third.ai"));
+    const responseMs = 5_000;
+    let clock = 0;
+    const requestTimes: number[] = [];
+    mock.method(performance, "now", () => clock);
+    mock.method(globalThis, "setTimeout", (callback: () => void, delay: number) => {
+      if (delay < RESUMABLE_STEP_TIMEOUT_MS) {
+        queueMicrotask(() => {
+          clock += delay;
+          callback();
+        });
+      }
+      return 1;
+    });
+    mock.method(globalThis, "clearTimeout", () => undefined);
+    mock.method(globalThis, "fetch", async () => {
+      requestTimes.push(clock);
+      clock += responseMs;
+      return Response.json({ code: "upload_concurrency_busy", detail: "上传通道已满" }, { status: 429 });
+    });
+
+    await assert.rejects(
+      uploadResumable(fd),
+      (err: unknown) => err instanceof ApiError && err.status === 429 && err.code === "upload_concurrency_busy",
+    );
+    const firstRefusalAt = responseMs;
+    assert.equal(clock - firstRefusalAt, UPLOAD_TIMEOUT_MS);
+    assert.ok(requestTimes.every((startedAt) => startedAt < firstRefusalAt + UPLOAD_TIMEOUT_MS));
+  });
+
+  it("stops polling when the caller cancels during an upload-slot wait", async ({ mock }) => {
+    const fd = new FormData();
+    fd.set("client_upload_id", "client-cancelled-slot");
+    fd.set("file", new File(["ai"], "box.ai"));
+    const caller = new AbortController();
+    let markWaiting: (() => void) | undefined;
+    const waitStarted = new Promise<void>((resolve) => { markWaiting = resolve; });
+    mock.timers.enable({ apis: ["setTimeout"] });
+    const fetch = mock.method(globalThis, "fetch", async () =>
+      Response.json({ code: "upload_concurrency_busy" }, { status: 429 }),
+    );
+
+    const uploading = uploadResumable(fd, (progress) => {
+      if (progress.phase === "waiting") markWaiting?.();
+    }, caller.signal);
+    await waitStarted;
+    caller.abort();
+    await assert.rejects(uploading, /上传已停止/);
+    mock.timers.tick(UPLOAD_TIMEOUT_MS);
+    assert.equal(fetch.mock.callCount(), 1);
   });
 
   it("times out every stalled upload request instead of leaving the page pending forever", async () => {
@@ -481,7 +639,7 @@ describe("resumable upload", () => {
         (err: unknown) =>
           err instanceof UploadPausedError &&
           err.uploadId === "445566778899" &&
-          /服务器已保存收到的部分.*继续上传/.test(err.message),
+          /服务器尚未确认收到分片.*继续上传/.test(err.message),
       );
       assert.equal(uploads, 4);
       assert.equal(probes, 3);
@@ -544,72 +702,77 @@ describe("resumable upload", () => {
     }
   });
 
-  it("after a lost PUT response verifies committed bytes without sending their body again", async ({ mock }) => {
-    const chunkBytes = 1024 * 1024;
-    const source = Buffer.concat([Buffer.alloc(chunkBytes, 1), Buffer.from("tail")]);
-    const file = new File([source], "response-lost.ai");
-    const fd = new FormData();
-    fd.set("client_upload_id", "client-put-response-lost");
-    fd.set("file", file);
-    const serverId = "556677889900";
-    let received = 0;
-    let completeCalls = 0;
-    let starts = 0;
-    let probes = 0;
-    const requestIds = new Set<string>();
-    const bodyWrites: [offset: number, bytes: number][] = [];
-    const verified: number[] = [];
-    const upload = (phase: "paused" | "ready") => ({
-      id: serverId, phase, bytes: file.size, received,
-      files: [{ field: "ai", name: file.name, bytes: file.size, received }],
-    });
-    const respond = (phase: "paused" | "ready") =>
-      Response.json({ upload: upload(phase), prefix_verification: true });
-    mock.method(globalThis, "fetch", async (input: string, init: RequestInit) => {
-      const headers = new Headers(init.headers);
-      const requestId = headers.get("x-upload-request-id");
-      assert.match(requestId || "", /^[a-f0-9-]{36}$/);
-      assert.ok(requestId && !requestIds.has(requestId));
-      requestIds.add(requestId);
-      if (input === "/api/uploads") {
-        probes += 1;
-        assert.equal(init.cache, "no-store");
-        return Response.json([upload("paused")]);
-      }
-      if (input.endsWith("/complete")) {
-        completeCalls += 1;
-        assert.equal(received, file.size);
-        return respond("ready");
-      }
-      if (init.method === "POST") {
-        starts += 1;
+  for (const [failure, rejectResponse] of [
+    ["lost PUT response", () => { throw new TypeError("first response lost after the chunk was stored"); }],
+    ["Cloudflare 530 after PUT", () => new Response("error code: 1033", { status: 530, headers: { "Content-Type": "text/plain" } })],
+  ] as const) {
+    it(`after ${failure} verifies committed bytes without sending their body again`, async ({ mock }) => {
+      const chunkBytes = 1024 * 1024;
+      const source = Buffer.concat([Buffer.alloc(chunkBytes, 1), Buffer.from("tail")]);
+      const file = new File([source], "response-lost.ai");
+      const fd = new FormData();
+      fd.set("client_upload_id", "client-put-response-lost");
+      fd.set("file", file);
+      const serverId = "556677889900";
+      let received = 0;
+      let completeCalls = 0;
+      let starts = 0;
+      let probes = 0;
+      const requestIds = new Set<string>();
+      const bodyWrites: [offset: number, bytes: number][] = [];
+      const verified: number[] = [];
+      const upload = (phase: "paused" | "ready") => ({
+        id: serverId, phase, bytes: file.size, received,
+        files: [{ field: "ai", name: file.name, bytes: file.size, received }],
+      });
+      const respond = (phase: "paused" | "ready") =>
+        Response.json({ upload: upload(phase), prefix_verification: true });
+      mock.method(globalThis, "fetch", async (input: string, init: RequestInit) => {
+        const headers = new Headers(init.headers);
+        const requestId = headers.get("x-upload-request-id");
+        assert.match(requestId || "", /^[a-f0-9-]{36}$/);
+        assert.ok(requestId && !requestIds.has(requestId));
+        requestIds.add(requestId);
+        if (input === "/api/uploads") {
+          probes += 1;
+          assert.equal(init.cache, "no-store");
+          return Response.json([upload("paused")]);
+        }
+        if (input.endsWith("/complete")) {
+          completeCalls += 1;
+          assert.equal(received, file.size);
+          return respond("ready");
+        }
+        if (init.method === "POST") {
+          starts += 1;
+          return respond("paused");
+        }
+        const offset = Number(headers.get("x-upload-offset"));
+        if (init.body instanceof ArrayBuffer) {
+          bodyWrites.push([offset, init.body.byteLength]);
+          if (offset < received) return Response.json({ upload: upload("paused"), offset_advanced: true });
+          assert.equal(offset, received);
+          received += init.body.byteLength;
+          if (offset === 0) return rejectResponse();
+        } else {
+          const length = Number(headers.get("x-upload-prefix-bytes"));
+          assert.ok(length > 0 && offset + length <= received);
+          const digest = createHash("sha256").update(source.subarray(offset, offset + length)).digest("hex");
+          assert.equal(headers.get("x-upload-sha256"), digest);
+          verified.push(length);
+        }
         return respond("paused");
-      }
-      const offset = Number(headers.get("x-upload-offset"));
-      if (init.body instanceof ArrayBuffer) {
-        bodyWrites.push([offset, init.body.byteLength]);
-        if (offset < received) return Response.json({ upload: upload("paused"), offset_advanced: true });
-        assert.equal(offset, received);
-        received += init.body.byteLength;
-        if (offset === 0) throw new TypeError("first response lost after the chunk was stored");
-      } else {
-        const length = Number(headers.get("x-upload-prefix-bytes"));
-        assert.ok(length > 0 && offset + length <= received);
-        const digest = createHash("sha256").update(source.subarray(offset, offset + length)).digest("hex");
-        assert.equal(headers.get("x-upload-sha256"), digest);
-        verified.push(length);
-      }
-      return respond("paused");
-    });
+      });
 
-    const receipt = await uploadResumable(fd);
-    assert.equal(receipt.receipt, serverId);
-    assert.deepEqual(bodyWrites, [[0, chunkBytes], [chunkBytes, 4]]);
-    assert.deepEqual(verified, [chunkBytes]);
-    assert.equal(starts, 1);
-    assert.equal(probes, 1);
-    assert.equal(completeCalls, 1);
-  });
+      const receipt = await uploadResumable(fd);
+      assert.equal(receipt.receipt, serverId);
+      assert.deepEqual(bodyWrites, [[0, chunkBytes], [chunkBytes, 4]]);
+      assert.deepEqual(verified, [chunkBytes]);
+      assert.equal(starts, 1);
+      assert.equal(probes, 1);
+      assert.equal(completeCalls, 1);
+    });
+  }
 
   it("does not recreate an upload discarded elsewhere while its PUT response was lost", async ({ mock }) => {
     const file = new File(["ai"], "discarded.ai");

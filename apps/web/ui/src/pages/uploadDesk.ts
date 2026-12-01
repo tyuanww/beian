@@ -1,12 +1,13 @@
 import type { PendingUploadReceipt } from "../api";
-import { uploadAllowsReadyReceipt, type UploadKind, type UploadPhase, type UploadSnapshot } from "../uploadStore";
+import { uploadAllowsReadyReceipt, uploadIsBusy, type UploadKind, type UploadPhase, type UploadSnapshot } from "../uploadStore";
+import { UPLOAD_WAITING_COPY } from "../copy/labels";
 import type { DeskCardRow } from "./deskBoard";
 import { stemFromFilename } from "./stemName";
 
 export type PendingUploadItem = {
   key: string;
   kind: UploadKind;
-  phase: Extract<UploadPhase, "uploading" | "retrying" | "confirming" | "paused" | "ready" | "failed">;
+  phase: Exclude<UploadPhase, "draft">;
   title: string;
   productName: string | null;
   packSurface: string | null;
@@ -81,13 +82,13 @@ export function pendingUploadItems(
             Boolean(local.clientUploadId && receipt.client_upload_id === local.clientUploadId)),
       )
     : undefined;
-  if (local && local.kind === kind && ["uploading", "retrying", "confirming", "paused", "ready", "failed"].includes(local.phase)) {
+  if (local && local.kind === kind && local.phase !== "draft") {
     const recoveredReady = matchedReceipt?.phase === "ready" && uploadAllowsReadyReceipt(local);
     const recoveredPaused =
       matchedReceipt?.phase === "paused" &&
       local.phase !== "ready" &&
       !(local.phase === "failed" && !local.recoverable) &&
-      !uploadIsLocallyBusy(local.phase);
+      !uploadIsBusy(local);
     const useRemote = recoveredReady || recoveredPaused;
     const receipt = recoveredReady || recoveredPaused ? matchedReceipt.id : local.receipt || null;
     const files = useRemote ? matchedReceipt.files : local.files;
@@ -99,7 +100,7 @@ export function pendingUploadItems(
     out.push({
       key: receipt ? `receipt:${receipt}` : `active:${kind}`,
       kind,
-      phase: phase as PendingUploadItem["phase"],
+      phase,
       title: local.productName.trim() || matchedReceipt?.product_name || receiptDisplayTitle(files),
       productName: local.productName.trim() || matchedReceipt?.product_name || null,
       packSurface: local.packSurface || matchedReceipt?.pack_surface || null,
@@ -134,27 +135,25 @@ export function pendingUploadItems(
 }
 
 export function pendingUploadCard(item: PendingUploadItem, readyLabel: string): DeskCardRow {
-  const busy = uploadIsLocallyBusy(item.phase);
+  const busy = uploadIsBusy(item);
+  const waiting = item.phase === "waiting";
   const failed = item.phase === "failed";
   const paused = item.phase === "paused";
   return {
     id: item.key,
     shortId: item.receipt ? item.receipt.slice(0, 8) : "上传中",
     title: item.title,
-    statusText: busy ? "上传中" : failed ? "上传失败" : paused ? "待继续上传" : readyLabel,
+    statusText: waiting ? UPLOAD_WAITING_COPY.label : busy ? "上传中" : failed ? "上传失败" : paused ? "待继续上传" : readyLabel,
     statusColor: busy ? "processing" : failed ? "error" : "warning",
     at: item.at,
     live:
-      item.phase === "confirming"
-        ? "服务器确认中"
-        : item.phase === "retrying"
-          ? "网络波动，正在重连"
-          : item.phase === "uploading"
-            ? `已上传 ${item.pct}%`
-            : paused
-              ? item.pct > 0 ? `已保存 ${item.pct}%，点开继续` : item.error || "点开继续上传"
-              : null,
-    progress: busy ? item.pct : undefined,
+      waiting ? UPLOAD_WAITING_COPY.detail :
+      item.phase === "confirming" ? "服务器确认中" :
+      item.phase === "retrying" ? "网络波动，正在重连" :
+      item.phase === "uploading" ? `已上传 ${item.pct}%` :
+      paused ? item.pct > 0 ? `已保存 ${item.pct}%，点开继续` : item.error || "点开继续上传" :
+      null,
+    progress: busy && !waiting ? item.pct : undefined,
     error: failed ? item.error || "上传失败，请重新上传。" : null,
   };
 }
@@ -164,13 +163,9 @@ export function pendingUploadCard(item: PendingUploadItem, readyLabel: string): 
  * 本机仍在传时不能用回执重挂载页面，否则会中断当前 XHR。
  */
 export function pendingUploadOpenAction(item: PendingUploadItem): PendingUploadOpenAction {
-  if (uploadIsLocallyBusy(item.phase)) return "active";
+  if (uploadIsBusy(item)) return "active";
   if (item.isLocal && item.phase !== "ready") return "active";
   if (item.phase !== "ready") return item.receipt ? "resume" : "active";
   if (!item.receipt) return "active";
   return item.productName ? "start" : "resume";
-}
-
-function uploadIsLocallyBusy(phase: UploadPhase): boolean {
-  return phase === "uploading" || phase === "retrying" || phase === "confirming";
 }
