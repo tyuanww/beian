@@ -647,10 +647,10 @@ def _derive_component_box_net_proposals(
     *,
     source_hash: str,
     tolerance: float,
-) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], int, int]:
+    work_state: list[int],
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], int]:
     candidates_by_id: dict[str, dict[str, Any]] = {}
     net_proposals: list[dict[str, Any]] = []
-    work_state = [0]
     candidate_components: set[int] = set()
     # Keep the original basis when it already gives a published candidate ID.
     for refine_basis in (False, True):
@@ -706,7 +706,7 @@ def _derive_component_box_net_proposals(
                 )
         if net_proposals:
             break
-    return candidates_by_id, net_proposals, len(candidate_components), work_state[0]
+    return candidates_by_id, net_proposals, len(candidate_components)
 
 
 def _proposal_source_lines(structure: Mapping[str, Any]) -> list[LineString]:
@@ -735,6 +735,26 @@ def stroke_proposal_clears_face_interiors(
             if lines[int(index)].intersection(interior).length >= 1e-6:
                 return False
     return True
+
+
+def _node_proposal_components(
+    source_components: list[list[LineString]], endpoint_snap_mm: float,
+) -> tuple[list[list[LineString]], int]:
+    components: list[list[LineString]] = []
+    ignored = 0
+    for source_component in source_components:
+        if len(source_component) < 4:
+            ignored += 1
+            continue
+        # Snap only inside one component. Near-duplicate Illustrator strokes
+        # otherwise fragment a frame when GEOS nodes the linework.
+        normalized = _snap_same_assignment(source_component, endpoint_snap_mm)
+        for component in _partition_line_components(_extract_lines(unary_union(normalized))):
+            if len(component) < 4:
+                ignored += 1
+                continue
+            components.append(component)
+    return components, ignored
 
 
 def derive_rectangular_face_proposal(
@@ -767,24 +787,18 @@ def derive_rectangular_face_proposal(
         if len(unique_lines) == len(source_lines):
             raise
         source_components = _partition_spatial_line_components(unique_lines, tolerance)
-    components: list[list[LineString]] = []
-    ignored_open_components = 0
-    for source_component in source_components:
-        if len(source_component) < 4:
-            ignored_open_components += 1
-            continue
-        # Illustrator commonly exports the same finished edge more than once
-        # (appearance stroke, dieline stroke, or a nearly coincident duplicate).
-        # Normalize only inside one spatial component before GEOS nodes it.
-        normalized = _snap_same_assignment(source_component, tolerance)
-        for noded_component in _partition_line_components(_extract_lines(unary_union(normalized))):
-            if len(noded_component) < 4:
-                ignored_open_components += 1
-                continue
-            components.append(noded_component)
-    candidates_by_id, net_proposals, candidate_components, work_units = _derive_component_box_net_proposals(
-        components, source_hash=structure["source"]["sha256"], tolerance=tolerance,
-    )
+    work_state = [0]
+    # The first pass preserves existing proposals and their IDs. When it finds
+    # faces but no net, try preserving short distinct cap segments instead of
+    # snapping them together. Both passes use the same boundary-coverage and
+    # fit policies, and share the same work budget.
+    for endpoint_snap_mm in (tolerance, tolerance / 2):
+        components, ignored_open_components = _node_proposal_components(source_components, endpoint_snap_mm)
+        candidates_by_id, net_proposals, candidate_components = _derive_component_box_net_proposals(
+            components, source_hash=structure["source"]["sha256"], tolerance=tolerance, work_state=work_state,
+        )
+        if net_proposals or not candidate_components:
+            break
     if not net_proposals:
         raise TopologyError(
             "structure_box_net_missing",
@@ -923,11 +937,12 @@ def derive_rectangular_face_proposal(
             ),
             "diagnostics": {
                 "ignored_open_components": ignored_open_components,
+                "endpoint_snap_mm": endpoint_snap_mm,
             },
             "components_seen": len(source_components),
             "components_noded": len(components),
             "candidate_components": candidate_components,
-            "work_units": work_units,
+            "work_units": work_state[0],
         },
     }
 

@@ -11,6 +11,8 @@ import threading
 
 import pytest
 
+from packaging_structure_fixture import semantic_box
+
 
 PACKAGING = Path(__file__).resolve().parents[4] / "workers" / "packaging"
 WORKER = PACKAGING / "illustrator" / "illustrator_worker.py"
@@ -2238,6 +2240,83 @@ def test_structure_export_writes_attempt_id_and_defaults_timeout_to_outer_ceilin
     assert isinstance(captured["attempt_id"], str) and len(str(captured["attempt_id"])) == 32
 
 
+def test_recognition_attempts_keep_closure_results_separate_from_failed_exports(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    pipeline = load_pipeline()
+    task_id = "012345abcdef"
+    output_root = tmp_path / "mockups" / task_id
+    product = {
+        "code": "sample-box",
+        "slug": "sample",
+        "display_name": "Private fixture title",
+        "source_ai": "private-fixture.ai",
+        "template": "template.json",
+    }
+    source = tmp_path / product["source_ai"]
+    source.write_bytes(b"one fixed synthetic source")
+    source_sha = pipeline.file_sha256(source)
+    pipeline.save_json(tmp_path / product["template"], {"print_layers": ["印刷"]})
+    illustrator = tmp_path / "Illustrator.app"
+    illustrator.mkdir()
+    attempt_ids = []
+    modes = iter([17, 20, None])
+
+    def export_fixture(command, capture_output, text):
+        config = pipeline.load_json(Path(command[2]))
+        attempt_ids.append(config["attempt_id"])
+        assert config["source_sha256"] == source_sha
+        cap_depth = next(modes)
+        if cap_depth is None:
+            # The third host leaves the second attempt's outputs in place.
+            return subprocess.CompletedProcess(command, 0, "", "private host diagnostic")
+        structure = semantic_box(source_hash=source_sha, top_cap_depth=cap_depth)
+        structure["source"]["adapter"] = "illustrator-stroke-proposal/1"
+        structure.update(faces=[], folds=[], root_face=None, validation={
+            "status": "review_required",
+            "errors": ["structure_proposal_requires_confirmation"],
+            "warnings": [],
+        })
+        pipeline.save_json(Path(config["structure_json"]), structure)
+        for key in ("full_pdf", "print_pdf"):
+            writer = pipeline.PdfWriter()
+            writer.add_blank_page(width=500, height=500)
+            writer.write(config[key])
+        pipeline.save_json(Path(config["result_json"]), {
+            "success": True,
+            "layers": ["印刷", "刀版"],
+            **{key: config[key] for key in ("attempt_id", "full_pdf", "print_pdf", "structure_json")},
+        })
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(pipeline.subprocess, "run", export_fixture)
+    trace_root = output_root / product["code"] / "structure_attempts"
+    traces = []
+    for expected in ("structure_box_net_missing", "structure_face_mapping_incomplete", "illustrator_structure_export_failed"):
+        with pytest.raises(pipeline.PipelineError) as raised:
+            pipeline.preflight_product_v2(product, tmp_path, output_root, False, {"application": str(illustrator)})
+        assert raised.value.code == expected
+        traces.append(pipeline.load_json(trace_root / f"{attempt_ids[-1]}.json"))
+
+    assert len(set(attempt_ids)) == len(list(trace_root.glob("*.json"))) == 3
+    assert [trace["attempt_id"] for trace in traces] == attempt_ids
+    assert {trace["task_ref"] for trace in traces} == {hashlib.sha256(task_id.encode()).hexdigest()[:16]}
+    assert {trace["source_ref"] for trace in traces} == {hashlib.sha256(source_sha.encode()).hexdigest()[:16]}
+    assert all(trace["kind"] == "mockup_structure_attempt" for trace in traces)
+    assert all(0 <= trace["export_elapsed_ms"] <= trace["elapsed_ms"] for trace in traces)
+    assert [(trace["stage"], trace["outcome"], trace["code"]) for trace in traces] == [
+        ("structure_resolution", "unresolved", "structure_box_net_missing"),
+        ("structure_resolution", "recognized", "structure_face_mapping_incomplete"),
+        ("illustrator_export", "failed", "illustrator_structure_export_failed"),
+    ]
+    assert [trace.get("net_proposals") for trace in traces] == [0, 1, None]
+    assert [trace.get("front_anchors") for trace in traces] == [0, 4, None]
+    assert [pipeline.load_json(trace_root / f"{attempt_id}.json") for attempt_id in attempt_ids] == traces
+    for private_value in (task_id, source_sha, str(tmp_path), source.name, product["display_name"], "private host diagnostic"):
+        assert private_value not in json.dumps(traces)
+
+
 @pytest.mark.parametrize("print_layers", [None, [], "印刷"])
 def test_structure_export_rejects_missing_or_non_array_print_layers_before_worker(
     tmp_path: Path,
@@ -2630,15 +2709,11 @@ def test_v2_hold_persists_source_bound_legacy_layer_candidates(
             ],
         }
 
-    class ReviewResolution:
-        status = "review_required"
-        code = "structure_semantics_missing"
-        message = "稿件里没有明确结构语义。"
-        resolved = None
-
-        @staticmethod
-        def as_dict():
-            return {"status": "review_required", "code": "structure_semantics_missing"}
+    review_resolution = pipeline.ResolutionResult(
+        status="review_required",
+        code="structure_semantics_missing",
+        message="稿件里没有明确结构语义。",
+    )
 
     def fake_preview(_source, destination, **_kwargs):
         preview = Path(destination).with_suffix(".png")
@@ -2646,7 +2721,7 @@ def test_v2_hold_persists_source_bound_legacy_layer_candidates(
         return preview
 
     monkeypatch.setattr(pipeline, "run_illustrator_structure_export", fake_export)
-    monkeypatch.setattr(pipeline, "resolve_structure", lambda *_args, **_kwargs: ReviewResolution())
+    monkeypatch.setattr(pipeline, "resolve_structure", lambda *_args, **_kwargs: review_resolution)
     monkeypatch.setattr(pipeline, "render_pdf_thumbnail", fake_preview)
 
     with pytest.raises(pipeline.PipelineHold) as caught:

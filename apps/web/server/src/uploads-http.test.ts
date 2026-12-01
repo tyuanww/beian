@@ -398,7 +398,7 @@ describe("upload then start", () => {
 
       const overflow = await create("client-slot-third");
       assert.equal(overflow.status, 429);
-      assert.deepEqual(await overflow.json(), { detail: "同时最多上传 2 份，请等其中一份完成后再试" });
+      assert.deepEqual(await overflow.json(), { detail: "同时最多上传 2 份，请等其中一份完成后再试", code: "upload_concurrency_busy" });
 
       const released = await app.request(`/api/uploads/${createdIds[0]}`, {
         method: "DELETE",
@@ -445,7 +445,7 @@ describe("upload then start", () => {
         body: legacy,
       });
       assert.equal(blocked.status, 429);
-      assert.deepEqual(await blocked.json(), { detail: "同时最多上传 2 份，请等其中一份完成后再试" });
+      assert.deepEqual(await blocked.json(), { detail: "同时最多上传 2 份，请等其中一份完成后再试", code: "upload_concurrency_busy" });
     } finally {
       for (const id of createdIds) {
         await app.request(`/api/uploads/${id}`, { method: "DELETE", headers: authHeader(owner) });
@@ -513,7 +513,7 @@ describe("upload then start", () => {
         }),
       });
       assert.equal(third.status, 429);
-      assert.deepEqual(await third.json(), { detail: "同时最多上传 2 份，请等其中一份完成后再试" });
+      assert.deepEqual(await third.json(), { detail: "同时最多上传 2 份，请等其中一份完成后再试", code: "upload_concurrency_busy" });
       releaseBody();
       assert.equal((await legacyPromise).status, 200);
     } finally {
@@ -571,7 +571,7 @@ describe("upload then start", () => {
         body: Uint8Array.from(chunk).buffer,
       });
       assert.equal(response.status, 429);
-      assert.deepEqual(await response.json(), { detail: "同时最多上传 2 份，请等其中一份完成后再试" });
+      assert.deepEqual(await response.json(), { detail: "同时最多上传 2 份，请等其中一份完成后再试", code: "upload_concurrency_busy" });
     } finally {
       for (const id of new Set(createdIds)) {
         await app.request(`/api/uploads/${id}`, { method: "DELETE", headers: authHeader(owner) });
@@ -892,6 +892,9 @@ describe("upload then start", () => {
         }),
       });
       assert.equal(resumable.status, 429);
+      assert.deepEqual(await resumable.json(), {
+        detail: `待开工上传最多保留 ${MAX_PENDING_RECEIPTS_PER_OWNER} 单，请先开始已有上传`,
+      });
     } finally {
       for (const rec of held) discardReceipt(rec.id, owner);
     }

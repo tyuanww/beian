@@ -152,7 +152,7 @@ export function pendingUploadCard(item: PendingUploadItem, readyLabel: string): 
           : item.phase === "uploading"
             ? `已上传 ${item.pct}%`
             : paused
-              ? `已保存 ${item.pct}%，点开继续`
+              ? item.pct > 0 ? `已保存 ${item.pct}%，点开继续` : item.error || "点开继续上传"
               : null,
     progress: busy ? item.pct : undefined,
     error: failed ? item.error || "上传失败，请重新上传。" : null,

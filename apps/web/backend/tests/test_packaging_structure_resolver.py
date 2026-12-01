@@ -40,6 +40,42 @@ def stroke_payload(**kwargs) -> dict:
     return payload
 
 
+def segmented_cap_stroke_payload(cap_depth: float) -> dict:
+    # A short segment on both cap sides represents a separate tuck-flap
+    # junction. Over-snapping the junction to the outer corners shortens the cap.
+    payload = stroke_payload(width=90, depth=20, height=75, top_cap_depth=cap_depth)
+    vertices = {vertex["id"]: vertex for vertex in payload["vertices"]}
+    cap_limit = max(vertex["y"] for vertex in vertices.values())
+    side_tips = []
+    for edge in payload["edges"]:
+        start, end = vertices[edge["start"]], vertices[edge["end"]]
+        if start["x"] != end["x"] or max(start["y"], end["y"]) != cap_limit:
+            continue
+        tip_key = "end" if end["y"] == cap_limit else "start"
+        tip = vertices[edge[tip_key]]
+        junction_id = f"{tip['id']}-junction"
+        payload["vertices"].append({"id": junction_id, "x": tip["x"], "y": cap_limit - 1.2})
+        edge[tip_key] = junction_id
+        side_tips.append({**edge, "id": f"{edge['id']}-tip", "start": junction_id, "end": tip["id"]})
+    payload["edges"].extend(side_tips)
+    return payload
+
+
+def test_stroke_proposal_preserves_short_segments_at_the_closure_edge():
+    result = resolve_structure_payload(segmented_cap_stroke_payload(18.9))
+    assert result.code == "structure_face_mapping_incomplete"
+    proposals = result.topology["net_proposals"]
+    assert len(proposals) == 1
+    assert len(proposals[0]["valid_anchors"]) == 4
+    assert proposals[0]["dimensions_mm"]["depth"] == 20
+
+
+def test_stroke_proposal_keeps_a_genuinely_short_closure_blocked():
+    result = resolve_structure_payload(segmented_cap_stroke_payload(17))
+    assert result.code == "structure_box_net_missing"
+    assert not (result.topology or {}).get("net_proposals")
+
+
 def append_linework(
     target: dict,
     source: dict,

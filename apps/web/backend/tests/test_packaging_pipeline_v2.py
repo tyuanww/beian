@@ -368,6 +368,7 @@ def test_illustrator_structure_export_accepts_a_windows_executable_path(
             json.dumps(
                 {
                     "success": True,
+                    "attempt_id": config["attempt_id"],
                     "full_pdf": config["full_pdf"],
                     "print_pdf": config["print_pdf"],
                     "structure_json": config["structure_json"],
@@ -386,6 +387,7 @@ def test_illustrator_structure_export_accepts_a_windows_executable_path(
         print_layers=["印刷"],
     )
     assert result["success"] is True
+    assert result["attempt_id"] == captured["attempt_id"]
     assert captured["proposal_layers"] == ["供应商结构候选"]
     assert captured["print_layers"] == ["印刷"]
 
