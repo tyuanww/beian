@@ -11,12 +11,12 @@
     },
     {
       "name": "ui",
-      "min_tests": 795,
+      "min_tests": 802,
       "allowed_skips": []
     }
   ],
   "pytest": {
-    "min_tests": 1458,
+    "min_tests": 1461,
     "max_deselected": 10,
     "allowed_skips": [
       {

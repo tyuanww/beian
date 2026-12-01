@@ -1,6 +1,7 @@
 import { useEffect, useSyncExternalStore } from "react";
 import {
   api,
+  isUploadConcurrencyBusy,
   UploadPausedError,
   UPLOAD_TIMEOUT_MS,
   type PendingUploadReceipt,
@@ -134,11 +135,12 @@ function storedSnapshot(kind: UploadKind, value: unknown): UploadSnapshot | null
     (raw.recoverable !== false && ["uploading", "retrying", "confirming", "paused"].includes(raw.phase || ""));
   const deterministicFailure = raw.phase === "failed" && !recoverable;
   const hasServerUpload = typeof raw.uploadId === "string";
+  const paused = raw.phase === "paused" || hasServerUpload;
   const phase: UploadPhase = ready
     ? "ready"
     : deterministicFailure
       ? "failed"
-      : hasServerUpload
+      : paused
         ? "paused"
         : "failed";
   return {
@@ -162,9 +164,11 @@ function storedSnapshot(kind: UploadKind, value: unknown): UploadSnapshot | null
         ? raw.error || "上传失败，请重新选择文件。"
         : hasServerUpload
           ? "页面已刷新。请重新选择同一文件；服务器已确认的分片会从断点继续。"
-          : recoverable
-            ? "页面已刷新，暂时无法确认服务器状态；正在按上传标识查找，请重新选择同一文件备用。"
-            : "页面已刷新，请重新选择文件。",
+          : paused
+            ? "页面已刷新，请重新选择同一文件继续上传。"
+            : recoverable
+              ? "页面已刷新，暂时无法确认服务器状态；正在按上传标识查找，请重新选择同一文件备用。"
+              : "页面已刷新，请重新选择文件。",
     createdAt: typeof raw.createdAt === "string" ? raw.createdAt : new Date().toISOString(),
   };
 }
@@ -359,16 +363,17 @@ export function createUploadStore(
         const latest = state[kind];
         if (generation !== runGeneration || !latest || latest.attempt !== attempt) return;
         delete controllers[kind];
-        const recoverable = err instanceof UploadPausedError;
-        const serverId = recoverable ? err.uploadId || latest.uploadId : latest.uploadId;
+        const interrupted = err instanceof UploadPausedError;
+        const concurrencyBusy = isUploadConcurrencyBusy(err);
+        const serverId = (interrupted ? err.uploadId : undefined) || latest.uploadId;
         publish(kind, {
           ...latest,
-          phase: recoverable && serverId ? "paused" : "failed",
+          phase: concurrencyBusy || (interrupted && serverId) ? "paused" : "failed",
           error: errorMessage(err),
           receipt: undefined,
           uploadId: serverId,
           retryAttempt: undefined,
-          recoverable,
+          recoverable: interrupted || concurrencyBusy,
         });
       });
 
@@ -534,7 +539,7 @@ export function createUploadStore(
       error:
         receipt.phase === "paused"
           ? completeFiles(kind, current.files)
-            ? "上传已暂停，服务器已保存收到的部分"
+            ? (current.phase === "paused" && current.error) || "上传已暂停，服务器已保存收到的部分"
             : "上传已暂停，服务器已保存收到的部分；请重新选择同一文件继续"
           : undefined,
       createdAt: receipt.created_at,

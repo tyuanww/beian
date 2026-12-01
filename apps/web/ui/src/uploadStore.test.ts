@@ -5,6 +5,7 @@ import { createUploadStore, uploadCanRetry, uploadPhaseLine, type UploadTranspor
 import { UPLOAD_TOO_LARGE } from "./uploadLimit.js";
 
 type PendingCall = {
+  form: FormData;
   signal?: AbortSignal;
   progress?: (value: UploadProgress) => void;
   resolve: (value: UploadReceipt) => void;
@@ -13,9 +14,9 @@ type PendingCall = {
 
 function controlledTransport() {
   const calls: PendingCall[] = [];
-  const transport: UploadTransport = (_form, progress, signal) =>
+  const transport: UploadTransport = (form, progress, signal) =>
     new Promise<UploadReceipt>((resolve, reject) => {
-      calls.push({ signal, progress, resolve, reject });
+      calls.push({ form, signal, progress, resolve, reject });
     });
   return { calls, transport };
 }
@@ -155,6 +156,65 @@ describe("uploadStore", () => {
     store.retry("mockup");
     assert.equal(fake.calls.length, 2);
     assert.equal(store.get("mockup")?.phase, "uploading");
+  });
+
+  it("并发占满前后暂停，手动继续沿用文件、上传身份和确认进度", async () => {
+    const storage = memoryStorage();
+    const fake = controlledTransport();
+    const store = createUploadStore(fake.transport, async () => undefined, storage, "ou_slots_full");
+    const selected = ai();
+    store.replaceFile("mockup", "ai", selected);
+    const clientUploadId = fake.calls[0]?.form.get("client_upload_id");
+    assert.ok(clientUploadId);
+    const busy = new ApiError(429, "上传通道忙，请稍后继续", false, "upload_concurrency_busy");
+    fake.calls[0]?.reject(busy);
+    await flush();
+
+    assert.equal(store.get("mockup")?.phase, "paused");
+    assert.equal(store.get("mockup")?.uploadId, undefined);
+    assert.equal(store.get("mockup")?.loaded, 0);
+    assert.equal(uploadPhaseLine(store.get("mockup")!, ""), busy.message);
+    assert.equal(uploadCanRetry(store.get("mockup")), true);
+    const restored = createUploadStore(controlledTransport().transport, async () => undefined, storage, "ou_slots_full");
+    assert.equal(restored.get("mockup")?.phase, "paused");
+    assert.equal(restored.get("mockup")?.clientUploadId, clientUploadId);
+    assert.match(restored.get("mockup")?.error || "", /重新选择同一文件/);
+    assert.equal(fake.calls.length, 1);
+
+    store.retry("mockup");
+    assert.equal(fake.calls[1]?.form.get("file"), selected);
+    assert.equal(fake.calls[1]?.form.get("client_upload_id"), clientUploadId);
+    const serverId = "112233445566";
+    fake.calls[1]?.progress?.({ pct: 50, loaded: 1, total: 2, uploadId: serverId });
+    fake.calls[1]?.reject(busy);
+    await flush();
+
+    assert.equal(store.get("mockup")?.phase, "paused");
+    assert.equal(store.get("mockup")?.uploadId, serverId);
+    assert.equal(store.get("mockup")?.loaded, 1);
+    assert.equal(store.get("mockup")?.pct, 50);
+    store.retry("mockup");
+    assert.equal(fake.calls[2]?.form.get("file"), selected);
+    assert.equal(fake.calls[2]?.form.get("client_upload_id"), clientUploadId);
+    fake.calls[2]?.resolve({ receipt: serverId, files: [{ field: "ai", name: selected.name, bytes: selected.size }] });
+    await flush();
+    assert.equal(store.get("mockup")?.phase, "ready");
+    assert.equal(store.get("mockup")?.receipt, serverId);
+  });
+
+  it("其他 429 拒绝不给继续上传按钮", async () => {
+    const fake = controlledTransport();
+    const store = createUploadStore(fake.transport);
+    store.replaceFile("mockup", "ai", ai());
+    const quota = new ApiError(429, "待开工上传已达暂存上限");
+    fake.calls[0]?.reject(quota);
+    await flush();
+
+    assert.equal(store.get("mockup")?.phase, "failed");
+    assert.equal(store.get("mockup")?.error, quota.message);
+    assert.equal(uploadCanRetry(store.get("mockup")), false);
+    store.retry("mockup");
+    assert.equal(fake.calls.length, 1);
   });
 
   it("首次会话未确认时保留为状态未知，不声称服务器已经保存分片", async () => {

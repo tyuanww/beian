@@ -163,7 +163,9 @@ import {
   oversizeMessage,
   uploadTotalTooLarge,
   verifyUploadChunk,
+  UploadConcurrencyError,
 } from "./uploads.js";
+import { logMockupUploadLink, observeUpload, type UploadTrace } from "./uploadDiagnostics.js";
 import {
   activeHits,
   assertCanAccessTask,
@@ -184,10 +186,10 @@ import {
 
 
 type NodeBindings = HttpBindings | Http2Bindings;
-type Env = { Bindings: NodeBindings; Variables: { session: Session } };
+type Env = { Bindings: NodeBindings; Variables: { session: Session; uploadTrace?: UploadTrace } };
 
 const app = new Hono<Env>();
-const VERSION = "0.31.1.37";
+const VERSION = "0.31.1.38";
 
 const STRUCTURE_INPUT_BODY_BYTES = 16 * 1024;
 
@@ -387,6 +389,7 @@ function finalJsonObject(text: string): Record<string, unknown> | null {
 }
 
 function boom(err: unknown): never {
+  if (err instanceof UploadConcurrencyError) throw err;
   const status = typeof err === "object" && err && "status" in err ? Number((err as { status: number }).status) : 500;
   const message = err instanceof Error ? err.message : String(err);
   if (err instanceof AuthBoundaryError) {
@@ -482,7 +485,7 @@ app.onError((err, c) => {
   if (err instanceof ReviewProblem) {
     return c.json(reviewProblemBody(err), err.status);
   }
-  if (err instanceof ApiProblem) {
+  if (err instanceof ApiProblem || err instanceof UploadConcurrencyError) {
     return c.json({ detail: err.message, code: err.code }, err.status);
   }
   if (err instanceof CompressionProblem) {
@@ -788,6 +791,7 @@ app.delete("/api/uploads/:id", (c) => {
 
 app.post(
   "/api/uploads/sessions",
+  observeUpload("session", uploadCoordinator.snapshot),
   bodyLimit({
     maxSize: UPLOAD_SESSION_METADATA_BYTES,
     onError: (c) => c.json({ detail: "上传文件信息过大" }, 413),
@@ -796,7 +800,10 @@ app.post(
     const s = need(c, "create");
     try {
       const body = await c.req.json();
-      return c.json({ upload: uploadCoordinator.start(receiptOwner(s), body), prefix_verification: true });
+      const upload = uploadCoordinator.start(receiptOwner(s), body);
+      c.get("uploadTrace")?.bindSession(upload.id);
+      c.get("uploadTrace")?.confirmed(upload.received);
+      return c.json({ upload, prefix_verification: true });
     } catch (err) {
       boom(err);
     }
@@ -805,6 +812,7 @@ app.post(
 
 app.put(
   "/api/uploads/sessions/:id/files/:field",
+  observeUpload("chunk", uploadCoordinator.snapshot),
   async (c, next) => {
     need(c, "create");
     await uploadCoordinator.runSession(c.req.param("id"), next);
@@ -816,7 +824,10 @@ app.put(
   async (c) => {
     const s = need(c, "create");
     try {
+      const trace = c.get("uploadTrace");
+      trace?.receiving();
       const chunk = Buffer.from(await c.req.arrayBuffer());
+      trace?.received(chunk.length);
       const offset = Number(c.req.header("x-upload-offset") || "NaN");
       const sha256 = c.req.header("x-upload-sha256") || "";
       const prefixBytes = c.req.header("x-upload-prefix-bytes");
@@ -825,21 +836,26 @@ app.put(
       const field = c.req.param("field");
       if (prefixBytes !== undefined && prefixBytes !== "0") {
         if (chunk.length) throw new HTTPException(400, { message: "续传校验请求不能携带文件内容" });
-        return c.json(verifyUploadChunk(id, owner, field, offset, Number(prefixBytes), sha256));
+        const result = verifyUploadChunk(id, owner, field, offset, Number(prefixBytes), sha256);
+        trace?.confirmed(result.upload.files.find(file => file.field === field)?.received);
+        return c.json(result);
       }
-      return c.json(appendUploadChunk(id, owner, field, offset, chunk, sha256, prefixBytes === "0"));
+      const result = appendUploadChunk(id, owner, field, offset, chunk, sha256, prefixBytes === "0");
+      trace?.confirmed(result.upload.files.find(file => file.field === field)?.received);
+      return c.json(result);
     } catch (err) {
       boom(err);
     }
   },
 );
 
-app.post("/api/uploads/sessions/:id/complete", async (c) => {
+app.post("/api/uploads/sessions/:id/complete", observeUpload("complete", uploadCoordinator.snapshot), async (c) => {
   const s = need(c, "create");
   try {
     const upload = await uploadCoordinator.runSession(c.req.param("id"), async () =>
       completeUploadSession(c.req.param("id"), receiptOwner(s)),
     );
+    c.get("uploadTrace")?.confirmed(upload.received);
     return c.json({ upload });
   } catch (err) {
     boom(err);
@@ -1044,6 +1060,7 @@ app.post("/api/mockups/start", async (c) => {
         fix: "服务下次启动会按 source_receipt 完成清理",
       });
     }
+    logMockupUploadLink(receiptId, id);
     try {
       enqueue({ kind: "mockup", id });
     } catch (err) {

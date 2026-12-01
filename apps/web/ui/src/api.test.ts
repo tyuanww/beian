@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { describe, it } from "node:test";
 import { API_DOWN_LOCAL, API_DOWN_PUBLIC } from "./apiHint.js";
 import {
@@ -398,10 +399,41 @@ describe("resumable upload", () => {
       );
       assert.equal(calls, 4);
       assert.ok(delays.includes(RESUMABLE_STEP_TIMEOUT_MS));
+      assert.equal(RESUMABLE_STEP_TIMEOUT_MS, 20_000);
     } finally {
       globalThis.fetch = originalFetch;
       globalThis.setTimeout = originalSetTimeout;
       globalThis.clearTimeout = originalClearTimeout;
+    }
+  });
+
+  it("aborts a metadata request when only the response headers have arrived", async ({ mock }) => {
+    const fd = new FormData();
+    fd.set("client_upload_id", "client-metadata-body-stall");
+    fd.set("file", new File(["ai"], "box.ai"));
+    const caller = new AbortController();
+    let markReading: ((signal: AbortSignal) => void) | undefined;
+    const readingBody = new Promise<AbortSignal>((resolve) => { markReading = resolve; });
+    mock.timers.enable({ apis: ["setTimeout"] });
+    mock.method(globalThis, "fetch", async (_input: string, init: RequestInit) => {
+      assert.ok(init.signal);
+      const signal = init.signal;
+      const body = new ReadableStream({
+        pull(stream) {
+          signal.addEventListener("abort", () => stream.error(signal.reason), { once: true });
+          markReading?.(signal);
+        },
+      }, { highWaterMark: 0 });
+      return new Response(body, { headers: { "Content-Type": "application/json" } });
+    });
+    const pending = uploadResumable(fd, undefined, caller.signal);
+    try {
+      const signal = await readingBody;
+      mock.timers.tick(20_000);
+      assert.equal(signal.aborted, true);
+    } finally {
+      caller.abort();
+      await assert.rejects(pending, /上传已停止/);
     }
   });
 
@@ -413,7 +445,9 @@ describe("resumable upload", () => {
     const fd = new FormData();
     fd.append("client_upload_id", "client-put-timeout");
     fd.append("file", file);
-    let calls = 0;
+    let uploads = 0;
+    let probes = 0;
+    const delays: number[] = [];
     const upload = {
       id: "445566778899",
       files: [{ field: "ai", name: file.name, bytes: file.size, received: 0, last_modified: 2468 }],
@@ -424,20 +458,20 @@ describe("resumable upload", () => {
       kind: "mockup",
       phase: "paused",
     };
-    globalThis.setTimeout = ((handler: TimerHandler) => {
+    globalThis.setTimeout = ((handler: TimerHandler, delay?: number) => {
+      delays.push(Number(delay));
       if (typeof handler === "function") handler();
       return 1;
     }) as typeof setTimeout;
     globalThis.clearTimeout = (() => undefined) as typeof clearTimeout;
-    globalThis.fetch = (async (_input, init) => {
-      calls += 1;
-      if (calls === 1) {
-        return new Response(JSON.stringify({ upload }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
+    globalThis.fetch = (async (input, init) => {
+      if (init?.method === "POST") return Response.json({ upload, prefix_verification: true });
+      if (String(input) === "/api/uploads") {
+        probes += 1;
+        return Response.json([upload]);
       }
-      assert.equal(String(init?.method), "PUT");
+      assert.equal(init?.method, "PUT");
+      uploads += 1;
       assert.equal(init?.signal?.aborted, true);
       throw new DOMException("timed out", "AbortError");
     }) as typeof fetch;
@@ -449,12 +483,159 @@ describe("resumable upload", () => {
           err.uploadId === "445566778899" &&
           /服务器已保存收到的部分.*继续上传/.test(err.message),
       );
-      assert.equal(calls, 5);
+      assert.equal(uploads, 4);
+      assert.equal(probes, 3);
+      assert.deepEqual(delays.filter((delay) => delay >= 20_000), [
+        20_000, 60_000, 20_000, 60_000, 20_000, 60_000, 20_000, 60_000,
+      ]);
     } finally {
       globalThis.fetch = originalFetch;
       globalThis.setTimeout = originalSetTimeout;
       globalThis.clearTimeout = originalClearTimeout;
     }
+  });
+
+  it("lets a 1 MiB chunk finish at 34,000 bytes/s", async ({ mock }) => {
+    const file = new File([new Uint8Array(1024 * 1024)], "slow.ai");
+    const fd = new FormData();
+    fd.set("client_upload_id", "client-slow-put");
+    fd.set("file", file);
+    const controller = new AbortController();
+    let markStarted: ((signal: AbortSignal) => void) | undefined;
+    const chunkStarted = new Promise<AbortSignal>((resolve) => { markStarted = resolve; });
+    const slowTransferMs = Math.ceil((file.size / 34_000) * 1000);
+    mock.timers.enable({ apis: ["setTimeout"] });
+    const respond = (received: number, phase: "paused" | "ready") => Response.json({
+      upload: {
+        id: "445566778899", phase, bytes: file.size, received,
+        files: [{ field: "ai", name: file.name, bytes: file.size, received }],
+      },
+      prefix_verification: true,
+    });
+    let bodyRequests = 0;
+    mock.method(globalThis, "fetch", async (input: string, init: RequestInit) => {
+      if (input.endsWith("/complete")) return respond(file.size, "ready");
+      if (init.method === "POST") return respond(0, "paused");
+      assert.ok(init.body instanceof ArrayBuffer);
+      assert.equal(init.body.byteLength, file.size);
+      assert.ok(init.signal);
+      const signal = init.signal;
+      bodyRequests += 1;
+      return new Promise<Response>((resolve, reject) => {
+        const timer = setTimeout(() => resolve(respond(file.size, "paused")), slowTransferMs);
+        signal.addEventListener("abort", () => {
+          clearTimeout(timer);
+          reject(signal.reason);
+        }, { once: true });
+        markStarted?.(signal);
+      });
+    });
+    const pending = uploadResumable(fd, undefined, controller.signal);
+    try {
+      const signal = await chunkStarted;
+      mock.timers.tick(20_000);
+      assert.equal(signal.aborted, false, "the metadata deadline must not abort the chunk");
+      mock.timers.tick(slowTransferMs - 20_000);
+      assert.equal((await pending).receipt, "445566778899");
+      assert.equal(bodyRequests, 1);
+    } finally {
+      controller.abort();
+      await pending.catch(() => undefined);
+    }
+  });
+
+  it("after a lost PUT response verifies committed bytes without sending their body again", async ({ mock }) => {
+    const chunkBytes = 1024 * 1024;
+    const source = Buffer.concat([Buffer.alloc(chunkBytes, 1), Buffer.from("tail")]);
+    const file = new File([source], "response-lost.ai");
+    const fd = new FormData();
+    fd.set("client_upload_id", "client-put-response-lost");
+    fd.set("file", file);
+    const serverId = "556677889900";
+    let received = 0;
+    let completeCalls = 0;
+    let starts = 0;
+    let probes = 0;
+    const requestIds = new Set<string>();
+    const bodyWrites: [offset: number, bytes: number][] = [];
+    const verified: number[] = [];
+    const upload = (phase: "paused" | "ready") => ({
+      id: serverId, phase, bytes: file.size, received,
+      files: [{ field: "ai", name: file.name, bytes: file.size, received }],
+    });
+    const respond = (phase: "paused" | "ready") =>
+      Response.json({ upload: upload(phase), prefix_verification: true });
+    mock.method(globalThis, "fetch", async (input: string, init: RequestInit) => {
+      const headers = new Headers(init.headers);
+      const requestId = headers.get("x-upload-request-id");
+      assert.match(requestId || "", /^[a-f0-9-]{36}$/);
+      assert.ok(requestId && !requestIds.has(requestId));
+      requestIds.add(requestId);
+      if (input === "/api/uploads") {
+        probes += 1;
+        assert.equal(init.cache, "no-store");
+        return Response.json([upload("paused")]);
+      }
+      if (input.endsWith("/complete")) {
+        completeCalls += 1;
+        assert.equal(received, file.size);
+        return respond("ready");
+      }
+      if (init.method === "POST") {
+        starts += 1;
+        return respond("paused");
+      }
+      const offset = Number(headers.get("x-upload-offset"));
+      if (init.body instanceof ArrayBuffer) {
+        bodyWrites.push([offset, init.body.byteLength]);
+        if (offset < received) return Response.json({ upload: upload("paused"), offset_advanced: true });
+        assert.equal(offset, received);
+        received += init.body.byteLength;
+        if (offset === 0) throw new TypeError("first response lost after the chunk was stored");
+      } else {
+        const length = Number(headers.get("x-upload-prefix-bytes"));
+        assert.ok(length > 0 && offset + length <= received);
+        const digest = createHash("sha256").update(source.subarray(offset, offset + length)).digest("hex");
+        assert.equal(headers.get("x-upload-sha256"), digest);
+        verified.push(length);
+      }
+      return respond("paused");
+    });
+
+    const receipt = await uploadResumable(fd);
+    assert.equal(receipt.receipt, serverId);
+    assert.deepEqual(bodyWrites, [[0, chunkBytes], [chunkBytes, 4]]);
+    assert.deepEqual(verified, [chunkBytes]);
+    assert.equal(starts, 1);
+    assert.equal(probes, 1);
+    assert.equal(completeCalls, 1);
+  });
+
+  it("does not recreate an upload discarded elsewhere while its PUT response was lost", async ({ mock }) => {
+    const file = new File(["ai"], "discarded.ai");
+    const fd = new FormData();
+    fd.set("client_upload_id", "client-discarded");
+    fd.set("file", file);
+    const start = {
+      upload: {
+        id: "445566778899", phase: "paused", bytes: file.size, received: 0,
+        files: [{ field: "ai", name: file.name, bytes: file.size, received: 0 }],
+      },
+      prefix_verification: true,
+    };
+    const calls: string[] = [];
+    mock.method(globalThis, "fetch", async (input: string, init: RequestInit) => {
+      calls.push(`${init.method || "GET"} ${input}`);
+      if (input === "/api/uploads") return Response.json([]);
+      if (init.method === "PUT") return new Response("gateway error", { status: 502 });
+      return Response.json(start);
+    });
+    await assert.rejects(uploadResumable(fd), (err: unknown) => err instanceof ApiError && err.status === 404);
+    assert.deepEqual(calls, [
+      "POST /api/uploads/sessions",
+      "PUT /api/uploads/sessions/445566778899/files/ai",
+      "GET /api/uploads",
+    ]);
   });
 
   it("retries a lost complete response without retransmitting the file", async () => {

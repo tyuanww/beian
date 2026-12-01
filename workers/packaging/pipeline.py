@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 from copy import deepcopy
+from datetime import datetime, timezone
 import hashlib
 import json
 import math
@@ -183,6 +184,56 @@ def save_json(path: Path, value: Any) -> None:
         except FileNotFoundError:
             pass
         raise
+
+
+class StructureRecognitionAttempt:
+    def __init__(self, output_root: Path, project_dir: Path, source_sha256: str):
+        self.id = uuid.uuid4().hex
+        self.path = project_dir / "structure_attempts" / f"{self.id}.json"
+        self.task_ref = (
+            hashlib.sha256(output_root.name.encode("ascii")).hexdigest()[:16]
+            if output_root.parent.name == "mockups" and re.fullmatch(r"[0-9a-f]{12}", output_root.name)
+            else None
+        )
+        self.source_ref = hashlib.sha256(source_sha256.encode("ascii")).hexdigest()[:16]
+        self.started_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+        self.started = time.perf_counter()
+        self.export_elapsed_ms: int | None = None
+
+    def record(self, stage: str, outcome: str, *, code: str | None = None, **counts: int) -> None:
+        elapsed_ms = round((time.perf_counter() - self.started) * 1000)
+        if self.export_elapsed_ms is None and (stage == "structure_resolution" or outcome == "failed"):
+            self.export_elapsed_ms = elapsed_ms
+        event = {
+            "kind": "mockup_structure_attempt",
+            "attempt_id": self.id,
+            "task_ref": self.task_ref,
+            "source_ref": self.source_ref,
+            "started_at": self.started_at,
+            "updated_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+            "elapsed_ms": elapsed_ms,
+            "export_elapsed_ms": self.export_elapsed_ms,
+            "stage": stage,
+            "outcome": outcome,
+            "code": code,
+            **counts,
+        }
+        try:
+            save_json(self.path, event)
+        except OSError:
+            print(json.dumps(event, separators=(",", ":")), file=sys.stderr, flush=True)
+
+    def record_resolution(self, resolution: ResolutionResult) -> None:
+        topology = resolution.topology or {}
+        proposals = topology.get("net_proposals", [])
+        self.record(
+            "structure_resolution",
+            "recognized" if resolution.status == "ready" or proposals else "unresolved",
+            code=resolution.code,
+            edges=len((resolution.structure or {}).get("edges", [])),
+            net_proposals=len(proposals),
+            front_anchors=sum(len(proposal.get("valid_anchors", [])) for proposal in proposals),
+        )
 
 
 def explicit_proposal_layers(
@@ -1167,6 +1218,7 @@ def run_illustrator_structure_export(
     print_layers: list[str] | None = None,
     source_sha256: str | None = None,
     allow_mixed_dieline: bool = False,
+    attempt_id: str | None = None,
 ) -> dict[str, Any]:
     """V2 exporter is explicit and object-level; legacy fallback stays unchanged."""
     app_path = Path(
@@ -1223,7 +1275,7 @@ def run_illustrator_structure_export(
         "structure_json": str(normalized_dir / "structure.json"),
         "result_json": str(result_path),
         "debug_log": str(normalized_dir / "jsx_debug.log"),
-        "attempt_id": uuid.uuid4().hex,
+        "attempt_id": attempt_id or uuid.uuid4().hex,
         "semantic_assignments": semantic_assignments or {},
         "proposal_layers": [str(value) for value in (proposal_layers or []) if str(value).strip()],
         "print_layers": normalized_print_layers,
@@ -1256,6 +1308,8 @@ def run_illustrator_structure_export(
             result = load_json(result_path)
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
             result = None
+    if not isinstance(result, dict) or result.get("attempt_id") != worker_config["attempt_id"]:
+        result = None
     if process.returncode != 0 or result is None:
         raise illustrator_export_failure(
             operation="structure",
@@ -1388,6 +1442,7 @@ def preflight_product_v2(
     artwork_value = product.get("artwork_pdf")
     artwork_pdf = resolve_from(manifest_dir, artwork_value) if artwork_value else None
     illustrator_result: dict[str, Any] | None = None
+    attempt = None
     if artwork_pdf is None:
         if not bool(illustrator_config.get("enabled", True)):
             raise PipelineError("V2 需要对象级清理后的 artwork PDF，但 Illustrator 已禁用")
@@ -1402,16 +1457,25 @@ def preflight_product_v2(
             )
         else:
             proposal_layers = []
-        illustrator_result = run_illustrator_structure_export(
-            source,
-            project_dir,
-            illustrator_config,
-            semantic_assignments=product.get("semantic_assignments"),
-            proposal_layers=proposal_layers,
-            print_layers=template.get("print_layers"),
-            source_sha256=source_sha256,
-            allow_mixed_dieline=structure_sidecar is None,
-        )
+        attempt = StructureRecognitionAttempt(output_root, project_dir, source_sha256)
+        attempt.record("illustrator_export", "running")
+        try:
+            illustrator_result = run_illustrator_structure_export(
+                source,
+                project_dir,
+                illustrator_config,
+                semantic_assignments=product.get("semantic_assignments"),
+                proposal_layers=proposal_layers,
+                print_layers=template.get("print_layers"),
+                source_sha256=source_sha256,
+                allow_mixed_dieline=structure_sidecar is None,
+                attempt_id=attempt.id,
+            )
+        except Exception as error:
+            code = error.code if isinstance(error, PipelineError) else "illustrator_export_error"
+            attempt.record("illustrator_export", "failed", code=code)
+            raise
+        attempt.record("structure_resolution", "running")
         artwork_pdf = Path(illustrator_result["print_pdf"])
         if structure_sidecar is None:
             structure_sidecar = Path(illustrator_result["structure_json"])
@@ -1422,6 +1486,7 @@ def preflight_product_v2(
             )
             if factory_hold is not None:
                 hold_code, hold_message = factory_hold
+                attempt.record("structure_resolution", "unresolved", code=hold_code)
                 resolution_path = project_dir / "structure_resolution.json"
                 save_json(
                     resolution_path,
@@ -1478,6 +1543,8 @@ def preflight_product_v2(
         if input_candidates is not None:
             resolution_payload["input_candidates"] = input_candidates
     save_json(resolution_path, resolution_payload)
+    if attempt is not None:
+        attempt.record_resolution(resolution)
     if resolution.status != "ready" or resolution.resolved is None:
         artwork_preview = render_pdf_thumbnail(
             artwork_pdf,

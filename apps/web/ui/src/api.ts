@@ -35,6 +35,11 @@ function bodyParams(value: unknown): ReviewParams | null {
 }
 
 export const UPLOAD_RECEIPT_EXPIRED_CODE = "upload_receipt_expired";
+const UPLOAD_CONCURRENCY_BUSY_CODE = "upload_concurrency_busy";
+
+export function isUploadConcurrencyBusy(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 429 && err.code === UPLOAD_CONCURRENCY_BUSY_CODE;
+}
 
 export function isUploadReceiptExpired(err: unknown): boolean {
   return err instanceof ApiError && err.status === 400 && err.code === UPLOAD_RECEIPT_EXPIRED_CODE;
@@ -50,6 +55,8 @@ export const GET_TIMEOUT_MS = 15_000;
 // 旧 multipart 仍是一条长连接；分片会话使用更短的单步上限，超时后进入“继续上传”。
 export const UPLOAD_TIMEOUT_MS = 15 * 60 * 1000;
 export const RESUMABLE_STEP_TIMEOUT_MS = 20_000;
+// 1 MiB at 34,000 bytes/s needs about 31 s before the server can reply.
+const RESUMABLE_CHUNK_TIMEOUT_MS = 60_000;
 const GET_RETRY_BASE_MS = 5_000;
 const GET_RETRY_MAX_MS = 60_000;
 type PendingGet = { epoch: number; promise: Promise<unknown> };
@@ -87,23 +94,25 @@ async function fetchJson<T>(path: string, opts: RequestOptions): Promise<T> {
   const controller = new AbortController();
   let timedOut = false;
   const abortFromCaller = () => controller.abort(requestInit.signal?.reason);
-  if (requestInit.signal) requestInit.signal.addEventListener("abort", abortFromCaller, { once: true });
+  if (requestInit.signal?.aborted) abortFromCaller();
+  else requestInit.signal?.addEventListener("abort", abortFromCaller, { once: true });
   const timeout = globalThis.setTimeout(() => {
     timedOut = true;
     controller.abort();
   }, timeoutMs ?? (getRequest ? GET_TIMEOUT_MS : UPLOAD_TIMEOUT_MS));
-  let res: Response;
   try {
-    res = await fetch(path, {
+    const res = await fetch(path, {
       credentials: "same-origin",
       ...requestInit,
       signal: controller.signal,
       headers,
     });
+    return await readJsonResponse<T>(res);
   } catch (err) {
     if (timedOut) {
       throw new ApiError(0, getRequest ? "审稿服务响应超时，请稍后重试。" : "上传请求响应超时，正在重试。", true);
     }
+    controller.signal.throwIfAborted();
     if (err instanceof TypeError) {
       const hint = describeBrokenApi(0, "text/html", apiHost()) || "审稿服务没回上。刷新后再试。";
       throw new ApiError(0, hint, true);
@@ -111,8 +120,11 @@ async function fetchJson<T>(path: string, opts: RequestOptions): Promise<T> {
     throw err;
   } finally {
     globalThis.clearTimeout(timeout);
-    if (requestInit.signal) requestInit.signal.removeEventListener("abort", abortFromCaller);
+    requestInit.signal?.removeEventListener("abort", abortFromCaller);
   }
+}
+
+async function readJsonResponse<T>(res: Response): Promise<T> {
   const ct = res.headers.get("content-type") || "";
   if (res.status === 413) {
     throw new ApiError(413, uploadTooLargeText(), false);
@@ -312,7 +324,12 @@ type UploadSessionResponse = {
 };
 
 function uploadStep<T>(path: string, opts: RequestInit): Promise<T> {
-  return request<T>(path, { ...opts, timeoutMs: RESUMABLE_STEP_TIMEOUT_MS });
+  const headers = new Headers(opts.headers);
+  const requestId = globalThis.crypto?.randomUUID?.();
+  if (requestId) headers.set("X-Upload-Request-Id", requestId);
+  const timeoutMs = opts.body instanceof ArrayBuffer ? RESUMABLE_CHUNK_TIMEOUT_MS : RESUMABLE_STEP_TIMEOUT_MS;
+  const run = isGet(opts) ? fetchJson : request;
+  return run<T>(path, { ...opts, headers, timeoutMs });
 }
 
 function abortError(): ApiError {
@@ -347,7 +364,7 @@ async function sha256Hex(buffer: ArrayBuffer): Promise<string> {
 }
 
 async function retryUploadCall<T>(
-  run: () => Promise<T>,
+  run: (attempt: number) => Promise<T>,
   onRetry: (attempt: number) => void,
   signal?: AbortSignal,
   uploadId?: string,
@@ -356,7 +373,7 @@ async function retryUploadCall<T>(
   for (let attempt = 0; attempt <= RESUMABLE_RETRIES; attempt += 1) {
     if (signal?.aborted) throw abortError();
     try {
-      return await run();
+      return await run(attempt);
     } catch (err) {
       lastError = err;
       if (signal?.aborted) throw abortError();
@@ -423,8 +440,8 @@ function confirmedFileBytes(session: PendingUploadReceipt, selected: SelectedUpl
 }
 
 /**
- * 云盘式上传：每 1 MB 独立确认，断线后沿用 client_upload_id 与服务器 offset。
- * 分片与完成接口都幂等，因此“服务端写成、响应丢了”也只会重试当前一步。
+ * 每 1 MiB 独立确认。续传沿用 client_upload_id，从服务端确认的 offset 继续。
+ * 分片响应丢失后重查 offset，已收到的范围只发摘要。
  */
 export async function uploadResumable(
   fd: FormData,
@@ -451,23 +468,23 @@ export async function uploadResumable(
       last_modified: file.lastModified,
     })),
   };
-  const started = await retryUploadCall(
-    () => uploadStep<UploadSessionResponse>("/api/uploads/sessions", {
-      method: "POST",
-      body: JSON.stringify(startBody),
-      signal,
-    }),
-    retryNotice,
+  const startSession = () => uploadStep<UploadSessionResponse>("/api/uploads/sessions", {
+    method: "POST",
+    body: JSON.stringify(startBody),
     signal,
-  );
+  });
+  const started = await retryUploadCall(startSession, retryNotice, signal);
   let session = started.upload;
   const verifyPrefix = started.prefix_verification === true;
   uploadId = session.id;
   if (session.phase === "ready" && !verifyPrefix) return uploadReceipt(session);
 
-  let loaded = session.files.reduce((sum, file) => sum + file.received, 0);
-  latestProgress = { loaded, total, pct: Math.round((loaded / total) * 100) };
-  onProgress?.({ ...latestProgress, phase: "uploading", uploadId });
+  const updateProgress = (includeComplete: boolean) => {
+    const loaded = session.files.reduce((sum, file) => sum + file.received, 0);
+    latestProgress = { loaded, total, pct: Math.min(100, Math.round((loaded / total) * 100)) };
+    if (loaded < total || includeComplete) onProgress?.({ ...latestProgress, phase: "uploading", uploadId });
+  };
+  updateProgress(true);
 
   for (const selected of input.files) {
     let confirmed = confirmedFileBytes(session, selected);
@@ -480,30 +497,38 @@ export async function uploadResumable(
       const sha256 = await sha256Hex(buffer);
       const digestOnly = verifyPrefix && checkingPrefix;
       const response = await retryUploadCall(
-        () => uploadStep<UploadSessionResponse>(path, {
-          method: "PUT",
-          headers: {
-            "Content-Type": "application/octet-stream",
-            "x-upload-offset": String(offset),
-            "x-upload-sha256": sha256,
-            ...(verifyPrefix ? { "x-upload-prefix-bytes": String(digestOnly ? end - offset : 0) } : {}),
-          },
-          body: digestOnly ? undefined : buffer,
-          signal,
-        }),
+        async (attempt): Promise<UploadSessionResponse> => {
+          if (attempt > 0 && verifyPrefix && !digestOnly) {
+            const uploads = await uploadStep<PendingUploadReceipt[]>("/api/uploads", { signal, cache: "no-store" });
+            const upload = uploads.find((item) => item.id === uploadId);
+            if (!upload) throw new ApiError(404, "上传会话已过期，请重新选择文件");
+            if (confirmedFileBytes(upload, selected) > offset) return { upload, offset_advanced: true };
+          }
+          return uploadStep<UploadSessionResponse>(path, {
+            method: "PUT",
+            headers: {
+              "Content-Type": "application/octet-stream",
+              "x-upload-offset": String(offset),
+              "x-upload-sha256": sha256,
+              ...(verifyPrefix ? { "x-upload-prefix-bytes": String(digestOnly ? end - offset : 0) } : {}),
+            },
+            body: digestOnly ? undefined : buffer,
+            signal,
+          });
+        },
         retryNotice,
         signal,
         uploadId,
       );
       session = response.upload;
       confirmed = confirmedFileBytes(session, selected);
-      if (response.offset_advanced === true && verifyPrefix && !checkingPrefix && confirmed > offset) continue;
+      if (response.offset_advanced === true && verifyPrefix && !checkingPrefix && confirmed > offset) {
+        updateProgress(true);
+        continue;
+      }
       if (confirmed < end || response.offset_advanced === true) throw new ApiError(409, "服务器没有确认本次上传分片");
       offset = end;
-      if (checkingPrefix) continue;
-      loaded = session.files.reduce((sum, file) => sum + file.received, 0);
-      latestProgress = { loaded, total, pct: Math.min(100, Math.round((loaded / total) * 100)) };
-      if (loaded < total) onProgress?.({ ...latestProgress, phase: "uploading", uploadId });
+      if (!checkingPrefix) updateProgress(false);
     }
   }
 

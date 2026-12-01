@@ -104,6 +104,24 @@ describe("uploadDesk", () => {
     assert.match(card.error || "", /上传超时/);
   });
 
+  it("并发占满的暂停卡能回到上传台，并保留暂停原因", () => {
+    const blocked: UploadSnapshot = {
+      ...local,
+      phase: "paused",
+      loaded: 0,
+      pct: 0,
+      receipt: undefined,
+      uploadId: undefined,
+      error: "同时最多上传 2 份，请等其中一份完成后再试",
+    };
+    const [item] = pendingUploadItems("compare", blocked, []);
+    assert.ok(item);
+    const card = pendingUploadCard(item, "待检查");
+    assert.equal(card.statusText, "待继续上传");
+    assert.equal(card.live, blocked.error);
+    assert.equal(pendingUploadOpenAction(item), "active");
+  });
+
   it("响应丢失时以同一上传标识的服务端回执为准，不同时画失败和待开工", () => {
     const failed: UploadSnapshot = {
       ...local,

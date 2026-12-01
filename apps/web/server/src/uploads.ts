@@ -144,6 +144,14 @@ export const MAX_PENDING_RECEIPTS_GLOBAL = 64;
 export const MAX_PENDING_BYTES_GLOBAL = 1024 * 1024 * 1024;
 export const UPLOAD_CONCURRENCY = 2;
 export const UPLOAD_BUSY = "同时最多上传 2 份，请等其中一份完成后再试";
+
+export class UploadConcurrencyError extends Error {
+  readonly status = 429;
+  readonly code = "upload_concurrency_busy";
+  constructor() {
+    super(UPLOAD_BUSY);
+  }
+}
 export const UPLOAD_CHUNK_BYTES = 1024 * 1024;
 export const UPLOAD_SESSION_METADATA_BYTES = 16 * 1024;
 export const UPLOAD_RELEASE_LEASE_MS = 2 * 60 * 1000;
@@ -219,7 +227,7 @@ export function createUploadCoordinator(limit = UPLOAD_CONCURRENCY): UploadCoord
 
   function acquire(sessionId?: string): () => void {
     const leases = recentUploadSessionIds();
-    if (occupancy(leases, sessionId) > limit) throw uploadFailure(UPLOAD_BUSY, 429);
+    if (occupancy(leases, sessionId) > limit) throw new UploadConcurrencyError();
     const token = Symbol("upload-claim");
     claims.set(token, sessionId);
     return () => {
@@ -886,7 +894,7 @@ function uploadSessionHasLease(session: UploadSession, maxAgeMs = UPLOAD_RELEASE
 function assertUploadSessionLeaseAvailable(session?: UploadSession): void {
   if (session && uploadSessionHasLease(session)) return;
   if (recentUploadSessionCount() >= UPLOAD_CONCURRENCY) {
-    throw uploadFailure(UPLOAD_BUSY, 429);
+    throw new UploadConcurrencyError();
   }
 }
 
