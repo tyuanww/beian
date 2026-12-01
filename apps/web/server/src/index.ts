@@ -189,7 +189,7 @@ type NodeBindings = HttpBindings | Http2Bindings;
 type Env = { Bindings: NodeBindings; Variables: { session: Session; uploadTrace?: UploadTrace } };
 
 const app = new Hono<Env>();
-const VERSION = "0.31.1.38";
+const VERSION = "0.31.1.39";
 
 const STRUCTURE_INPUT_BODY_BYTES = 16 * 1024;
 

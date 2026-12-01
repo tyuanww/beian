@@ -19,7 +19,7 @@ import { WaitCard } from "../chrome/WaitCard";
 import { mockupFailReason, mockupFailTag } from "./mockupError";
 import { AdminRotateFront, StructureConfirmPanel } from "./StructureConfirmPanel";
 import { RenderVersions } from "./RenderVersions";
-import { creatorLabel, NAV_LABEL } from "../copy/labels";
+import { creatorLabel, NAV_LABEL, UPLOAD_WAITING_COPY } from "../copy/labels";
 import { structureIssueCopy, structureStatusLabel } from "./mockupStructure";
 import { liveJobLine, mockupBoardProgress, shouldShowWaitCard } from "./waitCard";
 import { stemFromFilename } from "./stemName";
@@ -735,7 +735,7 @@ export function MockupNewPage({
             disabled={!receipt || busy || submitting}
             onClick={() => void run()}
           >
-            {submitting ? "正在提交" : busy ? "上传中" : "开始生成"}
+            {submitting ? "正在提交" : busy ? upload?.phase === "waiting" ? UPLOAD_WAITING_COPY.label : "上传中" : "开始生成"}
           </Button>
         </div>
       </header>

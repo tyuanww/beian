@@ -11,7 +11,7 @@
     },
     {
       "name": "ui",
-      "min_tests": 802,
+      "min_tests": 812,
       "allowed_skips": []
     }
   ],

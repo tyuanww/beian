@@ -1,5 +1,6 @@
 import { Button } from "antd";
 import type { PendingUploadReceipt } from "../api";
+import { uploadPausedLine } from "../copy/labels";
 import { uploadCanRetry, uploadPhaseLine, type UploadSnapshot } from "../uploadStore";
 import { formatBytes } from "../pages/stemName";
 
@@ -26,7 +27,7 @@ export function UploadProgressSlot({
   const line = ready
     ? readyText
     : receipt?.phase === "paused"
-      ? "上传已暂停，服务器已保存收到的部分"
+      ? uploadPausedLine(receipt.received)
       : snapshot
         ? uploadPhaseLine(snapshot, readyText)
         : readyText;

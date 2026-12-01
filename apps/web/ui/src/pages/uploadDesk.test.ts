@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { PendingUploadReceipt } from "../api.js";
 import type { UploadSnapshot } from "../uploadStore.js";
+import { deskCardState } from "./deskBoard.js";
 import {
   matchesDeskQuery,
   loadDeskReceipts,
@@ -85,6 +86,19 @@ describe("uploadDesk", () => {
     const card = pendingUploadCard(item, "待检查");
     assert.equal(card.live, "服务器确认中");
     assert.equal(card.progress, 100);
+  });
+
+  it("等待上传通道时保留本地进度和工作台入口，不被服务端暂停快照覆盖", () => {
+    const clientUploadId = "client-waiting-for-slot";
+    const waiting: UploadSnapshot = { ...local, clientUploadId, phase: "waiting", receipt: undefined, pct: 30, loaded: 9 };
+    const [item] = pendingUploadItems("compare", waiting, [
+      { ...restored, phase: "paused", client_upload_id: clientUploadId, received: 18 },
+    ]);
+    assert.ok(item);
+    assert.equal(item.phase, "waiting");
+    assert.equal(item.pct, 30);
+    assert.equal(pendingUploadOpenAction(item), "active");
+    assert.equal(deskCardState(pendingUploadCard(item, "待检查")), "等待上传通道 · 空闲后自动继续");
   });
 
   it("切回看板仍能看到上传失败并点回工作台重试", () => {

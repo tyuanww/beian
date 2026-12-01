@@ -3,6 +3,7 @@ import { Alert, App, Button } from "antd";
 import { api, isUploadReceiptExpired, type PendingUploadReceipt } from "../api";
 import { UploadProgressSlot } from "../chrome/UploadProgressSlot";
 import { UploadWell } from "../chrome/UploadWell";
+import { UPLOAD_WAITING_COPY } from "../copy/labels";
 import { rememberReviewHandoff } from "../jobHandoff";
 import {
   uploadIsBusy,
@@ -226,7 +227,7 @@ export function NewTaskPage({ canCreate, receiptId, onCreated, onBack }: Props) 
             disabled={!receipt || busy || submitting}
             onClick={() => void submit()}
           >
-            {submitting ? "正在提交" : busy ? "上传中" : "开始检查"}
+            {submitting ? "正在提交" : busy ? upload?.phase === "waiting" ? UPLOAD_WAITING_COPY.label : "上传中" : "开始检查"}
           </Button>
         </div>
       </header>
