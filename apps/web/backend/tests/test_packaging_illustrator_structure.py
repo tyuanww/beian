@@ -1884,11 +1884,101 @@ process.stdout.write(JSON.stringify({
     assert payload["reverseFoil"] == {"name": "烫雅银", "paths": 1, "truncated": False}
 
 
-def test_proposal_paths_are_cleaned_from_artwork_without_hiding_the_whole_layer():
+def test_structure_export_excludes_dielines_by_layer_or_object_from_artwork():
     source = EXPORTER.read_text(encoding="utf-8")
-    assert "chosenRecords" in source
-    assert "semanticItems.push(record.item)" in source
-    assert "withHiddenSemanticItems(semanticItems" in source
+    script = "\n".join(line for line in source.splitlines() if not line.startswith("#include "))
+    program = "const script = " + json.dumps(script) + r""";
+const vm = require("node:vm");
+
+function run(variant) {
+    const files = {};
+    const config = {
+        source_ai: "source.ai", source_sha256: "a".repeat(64),
+        full_pdf: "full.pdf", print_pdf: "artwork.pdf", structure_json: "structure.json",
+        debug_log: "debug.log", result_json: "result.json", print_layers: ["印刷"],
+    };
+    const mixed = variant === "mixed" || variant === "mixed-print-fallback";
+    const originalPrintLayerVisible = variant !== "mixed-print-fallback";
+    const originalKnifeLayerVisible = variant === "visible-knife-layer";
+    const document = {typename: "Document", artboards: [{artboardRect: [0, 50, 50, 0]}]};
+    const printLayer = {typename: "Layer", parent: document, visible: originalPrintLayerVisible,
+        name: variant === "mixed-print-fallback" ? "图文画稿" : "印刷"};
+    const knifeLayer = {typename: "Layer", parent: document, name: "刀线", visible: originalKnifeLayerVisible};
+    const excludedLayer = {typename: "Layer", parent: knifeLayer, name: "结构路径", visible: true};
+    const printSublayer = {typename: "Layer", parent: printLayer, name: "结构路径", visible: true};
+    const knife = {
+        typename: "PathItem", name: "刀线轮廓", stroked: true,
+        layer: mixed ? printSublayer : variant === "nested-knife-layer" ? excludedLayer : knifeLayer,
+        note: mixed || variant === "nested-knife-layer" ? "packaging:crease" : "",
+        pathPoints: [[2, 2], [2, 4]].map(anchor => ({anchor, leftDirection: anchor, rightDirection: anchor})),
+    };
+    knife.parent = knife.layer;
+    function layerVisible(layer) {
+        return layer === document || (layer.visible && layerVisible(layer.parent));
+    }
+    let knifeHidden = false;
+    let knifeWrites = 0;
+    Object.defineProperty(knife, "hidden", {
+        get: () => knifeHidden,
+        set(value) {
+            knifeWrites += 1;
+            if (!layerVisible(knife.layer)) throw Error("Target layer cannot be modified");
+            knifeHidden = value;
+        },
+    });
+    document.layers = [knifeLayer, printLayer];
+    document.pathItems = [knife, {typename: "PathItem", name: "印刷图文", layer: printLayer, filled: true}];
+    document.saveAs = file => {
+        files[file.path] = document.pathItems
+            .filter(item => layerVisible(item.layer) && !item.hidden)
+            .map(item => item.name);
+    };
+    document.close = mode => {
+        files.closed = {mode, printLayerVisible: printLayer.visible, knifeLayerVisible: knifeLayer.visible,
+            knifeHidden, knifeWrites};
+    };
+    vm.runInNewContext(script, {
+        app: {open: () => document}, PIPELINE_CONFIG_PATH: "config.json", UserInteractionLevel: {},
+        SaveOptions: {DONOTSAVECHANGES: "discard"}, PDFSaveOptions: function () {},
+        File: function (path) {
+            this.path = path;
+            this.open = () => true;
+            this.read = () => JSON.stringify(config);
+            this.writeln = () => {};
+            this.close = () => {};
+        },
+        applyUnattendedHost: () => ({}), restoreUnattendedArtwork() {},
+        writeJobProgress() {}, writeUtf8(path, content) { files[path] = JSON.parse(content); },
+        prepareUnattendedClose() {}, restoreUnattendedHost() {},
+    });
+    return files;
+}
+
+const variants = ["hidden-knife-layer", "visible-knife-layer", "nested-knife-layer", "mixed", "mixed-print-fallback"];
+process.stdout.write(JSON.stringify(Object.fromEntries(variants.map(name => [name, run(name)]))));
+"""
+    completed = subprocess.run(["node"], input=program, check=True, capture_output=True, text=True)
+    for variant, output in json.loads(completed.stdout).items():
+        result = output["result.json"]
+        assert result["success"], (variant, result.get("error"))
+        assert result["semantic_path_count"] == 1, variant
+        assert len(output["structure.json"]["edges"]) == 1, variant
+        assert output["artwork.pdf"] == ["印刷图文"], variant
+        mixed = variant in {"mixed", "mixed-print-fallback"}
+        assert result["proposal_mode"] == (variant in {"hidden-knife-layer", "visible-knife-layer"}), variant
+        full_pdf_items = {
+            "visible-knife-layer": ["刀线轮廓", "印刷图文"],
+            "mixed": ["刀线轮廓", "印刷图文"],
+            "mixed-print-fallback": [],
+        }
+        assert output["full.pdf"] == full_pdf_items.get(variant, ["印刷图文"]), variant
+        assert output["closed"] == {
+            "mode": "discard",
+            "printLayerVisible": variant != "mixed-print-fallback",
+            "knifeLayerVisible": variant == "visible-knife-layer",
+            "knifeHidden": False,
+            "knifeWrites": 2 if mixed else 0,
+        }, variant
 
 
 def test_structure_export_saves_only_a_unique_native_deboss_plate():
