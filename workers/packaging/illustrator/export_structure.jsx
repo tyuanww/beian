@@ -883,6 +883,31 @@ function withHiddenSemanticItems(items, callback) {
     }
 }
 
+function isOnHiddenLayer(item) {
+    try {
+        var layer = item.layer;
+        for (var depth = 0; layer && layer.typename === "Layer" && depth < 256; depth += 1) {
+            if (layer.visible === false) {
+                return true;
+            }
+            layer = layer.parent;
+        }
+    } catch (error) {
+        // Keep the object in the hide pass when its exclusion cannot be verified.
+    }
+    return false;
+}
+
+function semanticItemsOnVisibleLayers(items) {
+    var visibleItems = [];
+    for (var index = 0; index < items.length; index += 1) {
+        if (!isOnHiddenLayer(items[index])) {
+            visibleItems.push(items[index]);
+        }
+    }
+    return visibleItems;
+}
+
 function normalizedPrintLayerNames(values) {
     if (!(values instanceof Array)) {
         throw new Error("print_layers must be an array");
@@ -1935,8 +1960,9 @@ try {
     writeJobProgress(config, "saving_full_pdf");
     appendUtf8(debugPath, "v2 02 saving full pdf");
     savePdf(documentRef, config.full_pdf);
-    withHiddenSemanticItems(semanticItems, function () {
-        withConfiguredPrintLayers(documentRef, config.print_layers, function () {
+    withConfiguredPrintLayers(documentRef, config.print_layers, function () {
+        // Illustrator can refuse object edits on layers already excluded from the PDF.
+        withHiddenSemanticItems(semanticItemsOnVisibleLayers(semanticItems), function () {
             writeJobProgress(config, "saving_artwork_pdf");
             appendUtf8(debugPath, "v2 03 saving isolated artwork pdf");
             savePdf(documentRef, config.print_pdf);
