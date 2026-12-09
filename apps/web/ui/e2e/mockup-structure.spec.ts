@@ -199,7 +199,7 @@ test("无显式语义时已登录账号可多选本稿候选层并重跑同一�
   const selection = syntheticApi.calls.find(
     (call) => call.method === "POST" && call.path === `/api/mockups/${mockup.id}/structure/input`,
   );
-  expect(selection?.body).toEqual({ candidate_ids: [cutId, creaseId] });
+  expect(selection?.body).toEqual({ candidate_ids: [cutId, creaseId], retry_started_at: null });
 });
 
 test("旧单用原刀版重新识别，缩放拖动后仍可以提交", async ({ page, syntheticApi }) => {
@@ -260,6 +260,7 @@ test("旧单用原刀版重新识别，缩放拖动后仍可以提交", async ({
   const afterDrag = await artwork.boundingBox();
   expect(afterDrag!.x - beforeDrag!.x).toBeGreaterThan(15);
   await expect(artwork.locator(`[data-candidate-id="${cutId}"].is-selected`)).toHaveCount(1);
+  await expect(page.getByRole("button", { name: "按原稿重新识别", exact: true })).toHaveCount(0);
   const submit = page.getByRole("button", { name: "按当前图层重新识别" });
   await expect(submit).toBeInViewport({ ratio: 1 });
   await submit.click();
@@ -292,9 +293,316 @@ test("只有工艺板时可预览分层路径，无法提交结构层", async ({
   });
   await page.goto(`/mockup/${id}`);
   await expect(page.getByText("这份稿没有可选的结构层")).toBeVisible();
+  await expect(page.getByText(/请设计师核对 AI 原稿.+整理后重新上传/)).toBeVisible();
   await page.getByRole("button", { name: "哑油", exact: true }).hover();
   await expect(page.locator(`[data-candidate-id="${plateId}"] .structure-input-layer-stroke`)).toHaveAttribute("d", "M 10 20 L 40 60");
   await expect(page.getByRole("button", { name: "重新识别结构" })).toBeDisabled();
+});
+
+test("原稿重扫已排队但响应丢失时取回同一单并继续选正面", async ({ page, syntheticApi }) => {
+  const id = "abcdef123474";
+  const cutId = "proposal-layer-1111111111111111";
+  const startedAt = "2026-11-24T09:00:00.000Z";
+  const mockup: SyntheticMockup = {
+    id, title: "旧稿刀版识别失败", status: "review_required", job_status: "waiting_input",
+    job_started_at: startedAt, structure_status: "review_required", structure_code: "structure_box_net_missing",
+    files: [],
+    structure_input: {
+      schema: "packaging-structure-input-candidates/2",
+      proposal_layers: [
+        { id: cutId, name: "刀版", stroke_only_path_count: 24 },
+        { id: "proposal-layer-2222222222222222", name: "折线", stroke_only_path_count: 12 },
+      ],
+      selected_ids: [cutId, "proposal-layer-9999999999999999"], source_scan: "available", truncated: false, image_url: ARTWORK,
+    },
+  };
+  syntheticApi.mockups.push(mockup);
+  syntheticApi.loseNextStructureInputResponse = true;
+  const detailPath = `/api/mockups/${id}`;
+
+  await page.goto(`/mockup/${id}`);
+  const rescan = page.getByRole("button", { name: "按原稿重新识别", exact: true });
+  await expect(rescan).toBeEnabled();
+  await expect(page.getByText(/所选图层识别到了刀线或折线，仍未组成完整花盒/)).toBeVisible();
+  await expect(page.getByRole("checkbox", { name: /刀版/ })).toBeChecked();
+  await page.getByRole("checkbox", { name: /折线/ }).check();
+  await expect(page.getByRole("button", { name: "重新识别结构", exact: true })).toBeEnabled();
+  await expect(rescan).toHaveCount(0);
+  await page.getByRole("checkbox", { name: /折线/ }).uncheck();
+  await rescan.click();
+  await expect(page.getByText("正在生成，可离开页面。")).toBeVisible();
+  expect(mockup.job_status).toBe("queued");
+  expect(syntheticApi.calls.filter((call) => call.method === "GET" && call.path === detailPath)).toHaveLength(2);
+  expect(syntheticApi.calls.filter((call) => call.method === "POST" && call.path === `${detailPath}/structure/input`)
+    .map((call) => call.body)).toEqual([{ mode: "source", retry_started_at: startedAt }]);
+
+  Object.assign(mockup, {
+    status: "review_required",
+    job_status: "waiting_input",
+    structure_status: "review_required",
+    job_started_at: "2026-11-24T09:10:00.000Z",
+    structure_code: "structure_face_mapping_incomplete",
+    structure_input: undefined,
+    structure_preview: {
+      page_size_mm: [160, 100],
+      image_url: ARTWORK,
+      faces: [
+        face("body-a", [10, 25, 40, 75]),
+        face("body-b", [40, 25, 60, 75]),
+        face("body-c", [60, 25, 90, 75]),
+        face("body-d", [90, 25, 110, 75]),
+        face("cap-top", [10, 5, 40, 25]),
+        face("cap-bottom", [10, 75, 40, 95]),
+      ],
+      net_proposals: [netProposal({
+        id: "box-net-0001",
+        body_face_ids: ["body-a", "body-b", "body-c", "body-d"],
+        cap_face_ids: ["cap-top", "cap-bottom"],
+        strip_axis: "x",
+      })],
+    },
+  } satisfies Partial<SyntheticMockup>);
+  await expect(page.getByText("请选择需要 3D 打印的正面图", { exact: true })).toBeVisible();
+  await expect(rescan).toHaveCount(0);
+  await page.getByRole("button", { name: "B 面", exact: true }).click();
+  await page.getByRole("button", { name: "生成立体图", exact: true }).click();
+  await expect.poll(() => syntheticApi.calls.find(
+    (call) => call.method === "POST" && call.path === `/api/mockups/${id}/structure`,
+  )?.body).toEqual({ anchor: { proposal_id: "box-net-0001", front_face_id: "body-b", quarter_turns: 0 } });
+});
+
+test("可按原稿识别时，管理员仍可重试当前图层", async ({ page, syntheticApi }) => {
+  const id = "abcdef123476";
+  const cutId = "proposal-layer-1111111111111111";
+  const startedAt = "2026-11-24T09:00:00.000Z";
+  syntheticApi.mockups.push({
+    id, title: "需要核对选层", status: "review_required", job_status: "waiting_input",
+    job_started_at: startedAt, structure_status: "review_required", structure_code: "structure_box_net_missing", files: [],
+    structure_input: {
+      schema: "packaging-structure-input-candidates/2",
+      proposal_layers: [{ id: cutId, name: "刀版", stroke_only_path_count: 24 }],
+      selected_ids: [cutId], source_scan: "available", truncated: false,
+    },
+  });
+  let returnSubmit: () => void = () => {};
+  const pending = new Promise<void>((resolve) => { returnSubmit = resolve; });
+  await page.route(`**/api/mockups/${id}/structure/input`, async (route) => {
+    await pending;
+    await route.fallback();
+  });
+  await page.goto(`/mockup/${id}`);
+  const source = page.getByRole("button", { name: "按原稿重新识别" });
+  const currentLayers = page.getByRole("button", { name: "按当前图层重新识别" });
+  await expect(source).toBeEnabled();
+  await currentLayers.click();
+  try {
+    await expect(currentLayers).toBeDisabled();
+    await expect(source).toBeDisabled();
+    await expect(currentLayers.getByRole("img", { name: "loading" })).toBeVisible();
+    await expect(source.getByRole("img", { name: "loading" })).toHaveCount(0);
+    await expect(page.getByRole("status").filter({ hasText: "正在用所选图层重新识别结构。" })).toBeVisible();
+  } finally {
+    returnSubmit();
+  }
+  await expect.poll(() => syntheticApi.calls.find(
+    (call) => call.method === "POST" && call.path === `/api/mockups/${id}/structure/input`,
+  )?.body).toEqual({ candidate_ids: [cutId], retry_started_at: startedAt });
+});
+
+test("同一单的交接详情更新后，未编辑的勾选跟随最新识别结果", async ({ page, syntheticApi }) => {
+  const id = "abcdef123477";
+  const cutId = "proposal-layer-1111111111111111";
+  const creaseId = "proposal-layer-2222222222222222";
+  const input: NonNullable<SyntheticMockup["structure_input"]> = {
+    schema: "packaging-structure-input-candidates/2",
+    proposal_layers: [
+      { id: cutId, name: "刀版", stroke_only_path_count: 24 },
+      { id: creaseId, name: "折线", stroke_only_path_count: 12 },
+    ],
+    selected_ids: [cutId], source_scan: "available", truncated: false,
+  };
+  const handoff: SyntheticMockup = {
+    id, title: "待确认图层交接", status: "review_required", job_status: "waiting_input",
+    job_started_at: "2026-11-24T09:00:00.000Z", structure_status: "review_required",
+    structure_code: "structure_box_net_missing", structure_input: input, files: [],
+  };
+  syntheticApi.mockups.push({
+    ...handoff, job_started_at: "2026-11-24T09:10:00.000Z",
+    structure_input: { ...input, selected_ids: [creaseId] },
+  });
+  let returnDetail: () => void = () => {};
+  const pendingDetail = new Promise<void>((resolve) => { returnDetail = resolve; });
+  await page.route(`**/api/mockups/${id}`, async (route) => {
+    await pendingDetail;
+    await route.fallback();
+  });
+  await page.route("**/api/mockups/start", (route) => route.fulfill({ json: handoff }));
+  await page.goto("/mockup/new");
+  await page.getByLabel("平面稿文件").setInputFiles({
+    name: "structure-handoff.ai", mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.4\n"),
+  });
+  await expect(page.getByText("上传完成，可以开始生成。")).toBeVisible();
+  await page.getByRole("button", { name: "开始生成", exact: true }).click();
+  const cut = page.getByRole("checkbox", { name: /刀版/ });
+  const crease = page.getByRole("checkbox", { name: /折线/ });
+  const source = page.getByRole("button", { name: "按原稿重新识别" });
+  try {
+    await expect(cut).toBeChecked();
+    await expect(crease).not.toBeChecked();
+    await expect(source).toBeEnabled();
+  } finally {
+    returnDetail();
+  }
+  await expect(crease).toBeChecked();
+  await expect(cut).not.toBeChecked();
+  await expect(source).toBeEnabled();
+});
+
+test("图层提交读回同一轮次时保留勾选，过期后改为最新一轮的勾选", async ({ page, syntheticApi }) => {
+  const id = "abcdef123478";
+  const cutId = "proposal-layer-1111111111111111";
+  const creaseId = "proposal-layer-2222222222222222";
+  const startedAt = "2026-11-24T09:00:00.000Z";
+  const input: NonNullable<SyntheticMockup["structure_input"]> = {
+    schema: "packaging-structure-input-candidates/2",
+    proposal_layers: [
+      { id: cutId, name: "刀版", stroke_only_path_count: 24 },
+      { id: creaseId, name: "折线", stroke_only_path_count: 12 },
+    ],
+    selected_ids: [cutId], source_scan: "available", truncated: false,
+  };
+  const mockup: SyntheticMockup = {
+    id, title: "待确认图层已更新", status: "review_required", job_status: "waiting_input",
+    job_started_at: startedAt, structure_status: "review_required",
+    structure_code: "structure_box_net_missing", structure_input: input, files: [],
+  };
+  syntheticApi.mockups.push(mockup);
+  const detailPath = `/api/mockups/${id}`;
+  const posts: unknown[] = [];
+  await page.route(`**${detailPath}/structure/input`, async (route) => {
+    posts.push(route.request().postDataJSON());
+    if (posts.length === 1) {
+      await route.fulfill({ status: 502, json: { detail: "合成接口中断" } });
+      return;
+    }
+    mockup.job_started_at = "2026-11-24T09:10:00.000Z";
+    mockup.structure_input = { ...input, selected_ids: [creaseId] };
+    await route.fallback();
+  });
+  await page.goto(`/mockup/${id}`);
+  const cut = page.getByRole("checkbox", { name: /刀版/ });
+  const crease = page.getByRole("checkbox", { name: /折线/ });
+  const submit = page.getByRole("button", { name: "重新识别结构", exact: true });
+  await crease.check();
+  await submit.click();
+  await expect(page.getByText("提交结果未确认，可以重新识别。")).toBeVisible();
+  await expect(cut).toBeChecked();
+  await expect(crease).toBeChecked();
+  await submit.click();
+  await expect(page.getByRole("button", { name: "按原稿重新识别" })).toBeEnabled();
+  await expect(cut).not.toBeChecked();
+  await expect(crease).toBeChecked();
+  expect(posts).toEqual(Array(2).fill({ candidate_ids: [cutId, creaseId], retry_started_at: startedAt }));
+  expect(syntheticApi.calls.filter((call) => call.method === "GET" && call.path === detailPath)).toHaveLength(3);
+});
+
+test("原稿缺失或变化时请用户重新上传，保留图层及稿件预览", async ({ page, syntheticApi }) => {
+  const id = "abcdef123479";
+  const cutId = "proposal-layer-1111111111111111";
+  const input: NonNullable<SyntheticMockup["structure_input"]> = {
+    schema: "packaging-structure-input-candidates/2",
+    proposal_layers: [{ id: cutId, name: "刀版", stroke_only_path_count: 24 }],
+    selected_ids: [cutId], source_scan: "available", truncated: false, image_url: ARTWORK,
+  };
+  const mockup: SyntheticMockup = {
+    id, title: "原稿已变化", status: "review_required", job_status: "waiting_input",
+    job_started_at: "2026-11-24T09:00:00.000Z", structure_status: "review_required",
+    structure_code: "structure_box_net_missing", structure_input: input, files: [],
+  };
+  syntheticApi.mockups.push(mockup);
+  const postPath = `/api/mockups/${id}/structure/input`;
+  await page.route(`**${postPath}`, (route) => {
+    mockup.structure_input = { ...input, source_scan: "unavailable" };
+    return route.fallback();
+  });
+  await page.goto(`/mockup/${id}`);
+  const source = page.getByRole("button", { name: "按原稿重新识别" });
+  await source.click();
+  await expect(page.getByText("原稿已缺失或变化，请重新上传。")).toBeVisible();
+  await expect(source).toHaveCount(0);
+  await expect(page.getByRole("checkbox", { name: /刀版/ })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "按当前图层重新识别" })).toBeDisabled();
+  await expect(page.getByRole("img", { name: "当前稿件预览" })).toBeVisible();
+  await page.reload();
+  await expect(page.getByText("原稿已缺失或变化，请重新上传。")).toBeVisible();
+  expect(syntheticApi.calls.filter((call) => call.method === "POST" && call.path === postPath)).toHaveLength(1);
+});
+
+test("按原稿仍无法验证结构时保留人工选层，刷新也不自动提交默认刀版", async ({ page, syntheticApi }) => {
+  const id = "abcdef123475";
+  const cutId = "proposal-layer-1111111111111111";
+  const startedAt = "2026-11-24T09:00:00.000Z";
+  const rescannedAt = "2026-11-24T09:10:00.000Z";
+  const mockup: SyntheticMockup = {
+    id, title: "原稿结构仍未验证", status: "review_required", job_status: "waiting_input",
+    job_started_at: startedAt, structure_status: "review_required", structure_code: "structure_open_boundary", files: [],
+    structure_input: {
+      schema: "packaging-structure-input-candidates/2",
+      proposal_layers: [], selected_ids: [], source_scan: "available", truncated: false,
+    },
+  };
+  syntheticApi.mockups.push(mockup);
+  const sourcePath = `/api/mockups/${id}/structure/input`;
+  await page.goto(`/mockup/${id}`);
+  await expect(page.getByText(/未能形成闭合边界/)).toBeVisible();
+  const rescan = page.getByRole("button", { name: "按原稿重新识别", exact: true });
+  await expect(rescan).toBeEnabled();
+  await expect(page.getByRole("checkbox")).toHaveCount(0);
+  await expect(page.getByText(/重新上传/)).toHaveCount(0);
+  await rescan.click();
+  await expect(page.getByText("正在生成，可离开页面。")).toBeVisible();
+
+  Object.assign(mockup, {
+    status: "review_required",
+    job_status: "waiting_input",
+    job_started_at: rescannedAt,
+    structure_status: "review_required",
+    structure_code: "structure_box_net_missing",
+    structure_input: {
+      schema: "packaging-structure-input-candidates/2", image_url: ARTWORK,
+      proposal_layers: [{ id: cutId, name: "刀版", stroke_only_path_count: 24 }],
+      selected_ids: [], source_scan: "attempted", truncated: true,
+    },
+  } satisfies Partial<SyntheticMockup>);
+  await page.reload();
+  await expect(page.getByText("原稿结构仍未通过验证")).toBeVisible();
+  await expect(page.getByText("图层较多，列表未显示全部。请整理图层后重新上传。")).toBeVisible();
+  await expect(rescan).toHaveCount(0);
+  const layer = page.getByRole("checkbox", { name: /刀版/ });
+  const submit = page.getByRole("button", { name: "重新识别结构", exact: true });
+  await expect(layer).not.toBeChecked();
+  await expect(submit).toBeDisabled();
+  await layer.check();
+  await submit.click();
+  await expect(page.getByText("正在生成，可离开页面。")).toBeVisible();
+
+  Object.assign(mockup, {
+    status: "unsupported",
+    job_status: "failed",
+    structure_status: "unsupported",
+    structure_code: "structure_limit_exceeded",
+    structure_input: undefined,
+  } satisfies Partial<SyntheticMockup>);
+  await page.reload();
+  await expect(page.getByText(/结构线超过安全上限/)).toBeVisible();
+  await expect(rescan).toHaveCount(0);
+  await expect(submit).toHaveCount(0);
+  expect(syntheticApi.calls.filter(
+    (call) => call.method === "POST" && call.path === sourcePath,
+  ).map((call) => call.body)).toEqual([
+    { mode: "source", retry_started_at: startedAt },
+    { candidate_ids: [cutId], retry_started_at: rescannedAt },
+  ]);
 });
 
 test("唯一上刀线时黑盒提交默认结构层，不展示选层", async ({ page, syntheticApi }) => {
@@ -329,7 +637,7 @@ test("唯一上刀线时黑盒提交默认结构层，不展示选层", async ({
   const selection = syntheticApi.calls.find(
     (call) => call.method === "POST" && call.path === `/api/mockups/${mockup.id}/structure/input`,
   );
-  expect(selection?.body).toEqual({ candidate_ids: [cutId] });
+  expect(selection?.body).toEqual({ candidate_ids: [cutId], retry_started_at: null });
 });
 
 test("自动提交失败后露出选层，改勾选不会再自动提交", async ({ page, syntheticApi }) => {
@@ -462,7 +770,16 @@ test("没有结构确认权限时唯一上刀线也不自动提交", async ({ pa
   await page.goto(`/mockup/${mockup.id}`);
   await expect(page.getByRole("checkbox")).toHaveCount(0);
   await expect(page.getByText("重新识别结构")).toHaveCount(0);
-  await expect(page.getByText("生成失败。稿件里没有可自动识别的刀版。")).toBeVisible();
+  await expect(page.getByRole("button", { name: "按原稿重新识别", exact: true })).toHaveCount(0);
+  await expect(page.getByText("未能从稿件识别出打样所需的刀线和折线。")).toBeVisible();
+
+  if (mockup.structure_input) {
+    mockup.structure_input.selected_ids = [cutId];
+    mockup.structure_input.source_scan = "available";
+  }
+  await page.reload();
+  await expect(page.getByText("未能从稿件识别出打样所需的刀线和折线。")).toBeVisible();
+  await expect(page.getByRole("button", { name: "按原稿重新识别", exact: true })).toHaveCount(0);
   const selection = syntheticApi.calls.find(
     (call) => call.method === "POST" && call.path === `/api/mockups/${mockup.id}/structure/input`,
   );
@@ -503,7 +820,7 @@ test("旧单无分层预览仍可多选图层重跑", async ({ page, syntheticAp
   const selection = syntheticApi.calls.find(
     (call) => call.method === "POST" && call.path === `/api/mockups/${mockup.id}/structure/input`,
   );
-  expect(selection?.body).toEqual({ candidate_ids: [cutId] });
+  expect(selection?.body).toEqual({ candidate_ids: [cutId], retry_started_at: null });
 });
 
 test("截取后的分层预览仍显示安全截取说明", async ({ page, syntheticApi }) => {

@@ -186,12 +186,11 @@ describe("mockup V2 structure UX", () => {
     assert.equal(structureStatusLabel({ structure_status: "unsupported" }), "结构暂不支持");
     assert.match(
       structureIssueCopy({ structure_code: "structure_semantics_missing" }),
-      /没有可自动识别的刀版/,
+      /未能从稿件识别出打样所需的刀线和折线/,
     );
-    assert.match(
-      structureIssueCopy({ structure_code: "structure_semantics_missing" }, { desk: true }),
-      /请勾选「刀版」或「刀线」/,
-    );
+    const noCandidates = structureIssueCopy({ structure_code: "structure_semantics_missing" }, { desk: true });
+    assert.match(noCandidates, /请设计师核对 AI 原稿.+整理后重新上传/);
+    assert.doesNotMatch(noCandidates, /勾选/);
     assert.doesNotMatch(
       structureIssueCopy({ structure_code: "structure_semantics_missing" }),
       /packaging:cut/,
@@ -219,6 +218,14 @@ describe("mockup V2 structure UX", () => {
       /合并成一层/,
     );
     assert.match(structureIssueCopy({ structure_code: "structure_limit_exceeded" }), /安全上限/);
+    assert.match(structureIssueCopy({
+      structure_code: "structure_flat_pouch_outline_unverified",
+      structure_message: "未识别到可出图的袋片刀线，请核对是否有一面或两面独立闭合轮廓。",
+      structure_input: {
+        schema: "packaging-structure-input-candidates/2",
+        proposal_layers: [], selected_ids: [], source_scan: "attempted", truncated: false,
+      },
+    }, { desk: true }), /一面或两面独立闭合轮廓/);
   });
 
   it("turns semantic confirmation failures into an actionable inline retry", () => {

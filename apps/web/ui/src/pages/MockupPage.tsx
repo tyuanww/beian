@@ -1086,6 +1086,9 @@ export function MockupJobPage({
   }
 
   const flatFrontPending = job.status === "review_required" && job.flat_pouch_faces === 2;
+  const input = job.structure_input;
+  const recoveringStructure = input?.source_scan
+    || (job.structure_code === "structure_semantics_missing" && input?.selected_ids.length);
   if (flatFrontPending || job.structure_status === "review_required" || job.structure_status === "unsupported") {
     return (
       <section className="mockup-sheet is-structure-confirm">
@@ -1093,7 +1096,7 @@ export function MockupJobPage({
           <div>
             <h1 className="page-title">{mockTitle(job)}</h1>
             <p className="page-lead">
-              {flatFrontPending ? "待选正面。" : canAdmin && job.structure_input?.proposal_layers.length
+              {flatFrontPending ? "待选正面。" : canAdmin && input?.proposal_layers.length && !recoveringStructure
                 && !(job.structure_preview?.net_proposals || []).length
                 ? "请选择刀线所在图层。"
                 : job.structure_status === "review_required" && (job.structure_preview?.net_proposals || []).length

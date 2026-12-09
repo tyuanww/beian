@@ -10,7 +10,11 @@
 
 旧稿涂亮把刀线候选与烫雅银等填色工艺板分成两套预览预算（各 5000 路径 / 20000 点）；Illustrator 先盘点描边层，预算满了不再读 `PathPoints`，第二遍只扫第一遍剩下的项。未知或重复涂亮层和坏掉的工艺板单独跳过，不得把整份刀线预览清掉；超大或非法几何才关掉整份预览，管理员选层入口仍在。不得把两套预算合成一份。所选线稿仍须通过完整盒身环和上下封口验证，不能直接进入 Blender。
 
-旧稿缺少显式结构和手动选层、默认刀版没有可用边时，Illustrator 可另存一对与本次源稿和导出尝试绑定的结构 JSON 与画稿 PDF。只提取原可见印刷层中唯一的纯描边组，以及沿完整外缘相接的唯一粘口。候选画稿只隐藏实际导出结构边的对象。只有线稿为单一连通组件、没有被忽略的线组、成盒面内部没有描边，并且唯一完整盒型通过正面确认预检时，才采用这一对文件。其他情况沿用原画稿和原确认流程。工艺板预览沿用原有流程。
+旧稿缺少显式结构和手动选层、默认刀版没有可用边时，Illustrator 可另存一对与本次源稿和导出尝试绑定的结构 JSON 与画稿 PDF。只提取原可见印刷层中唯一的纯描边组，以及沿完整外缘相接的唯一粘口。候选画稿隐藏实际导出的结构对象，以及主流程在可见印刷层内识别出的刀线。采用这对文件前，确认线稿是单一连通组件，未忽略线组，成盒面内部无其他描边。唯一完整盒型须通过正面确认预检，印刷 PDF 须为可读取的单页，所有盒面须落在实际画板内。其他情况沿用原画稿和原确认流程。工艺板预览沿用原有流程。
+
+历史单已选结构层，且出现零条结构边、盒型不完整或轮廓未闭合时，管理员可在同一单「按原稿重新识别」。页面使用详情 `structure_input.source_scan` 的 `available` 状态，接口沿用同一份[原稿重扫错误码清单](../../workers/packaging/structure_v2/source_recovery_codes.json)。`POST /api/mockups/:id/structure/input` 接收 `mode: "source"` 与当前 `retry_started_at`，核验轮次和源稿哈希，清除上次选层和派生结构，再用原稿排队。原稿缺失或哈希变化时，详情显示 `source_scan: "unavailable"`，提交返回 `packaging_structure_source_unavailable` 并提示重新上传。
+
+原稿重扫先完成主结构和印刷 PDF。只有主结构返回可恢复的失败码时，才用独立导出尝试验证印刷层候选。该次导出及看门狗只处理自身目录。备用导出失败或候选未通过校验时，保留主画稿及主结构诊断。已经可选正面的结构、片装和超出结构预算的结果沿用各自处理流程。重扫后仍待人工处理时，`source_scan: "attempted"` 阻止页面自动提交旧默认层，用户可以选择其他实际结构层或请设计核对 AI 原稿。
 
 唯一顶层「激凹」或「击凹」的可用填色几何可单独导出原生工艺 PDF。系统同时绑定源稿、实际采用的印刷 PDF 和工艺 PDF 的哈希，确认品名面后沿用同一组文件。工艺层独立于刀线候选和印刷层，业务账号自动采用合格工艺板。
 
@@ -22,7 +26,7 @@ Shapely 拓扑只向已登录账号暴露完整“盒身环 + 封口组件”候
 
 通过预检的正面选择页默认显示可用的刀线、印刷和工艺图层。勾选只控制预览显示，业务账号只能提交已校验的正面。印刷原稿、工艺路径和可点选面共用画板坐标；同一画布缩放这一组数据。已接线的工艺路径通过只读详情字段提供，管理员选层的候选身份和写入权限按原合同校验。
 
-待选结构层与待选正面共用缩放画布，默认整图居中。管理员可在待选结构层页面按当前图层重新识别。显式重试校验本次显示的图层候选和上一轮开跑时间，沿用原稿与单号重新排队。普通选层的重复提交复用当前状态，排队中的重复请求也只返回当前状态。新一轮回到待确认时，旧轮次的重试请求返回 409。
+待选结构层与待选正面共用缩放画布，默认整图居中。管理员可在待选结构层页面按当前图层重新识别。页面提交图层时带上当前 `retry_started_at`。接口核对该轮次、实际源稿哈希和本次候选成员，再用同一原稿和单号排队。历史记录中已消失的图层不影响提交当前可见的候选。带轮次的重复请求只在同一轮结构识别排队或运行时复用作业状态。该轮识别结束后，重放返回 409。浏览器收到不确定的提交结果时重新读取详情，用户可以看到该轮真实进度。
 
 ## 打样与 Illustrator 补充合同
 
@@ -31,6 +35,8 @@ Shapely 拓扑只向已登录账号暴露完整“盒身环 + 封口组件”候
 ## Illustrator 宿主与禁止中断阶段
 
 结构识别每次发起 Illustrator 导出都在任务项目的 `structure_attempts/<attempt_id>.json` 保存独立记录。记录以同一个 `attempt_id` 校验导出结果，保存 `task_ref`、源稿指纹、最后到达的阶段、阶段结果、稳定错误码和耗时。`illustrator_export` 阶段的失败发生在导出，`structure_resolution` 阶段的 `structure_box_net_missing` 表示已经通过导出但缺少可提交的闭合盒型。记录只保存摘要，`task_ref` 与打样上传关联日志一致。
+
+Windows 原稿重扫在打开文档前校验源稿副本的 SHA-256。副本放在源稿同一目录，以保留相对链接的解析位置。Agent 确认桥接结束且文档已关闭后清理副本。无法确认关闭时，副本随任务保留。备用导出的结果和失败码写入本轮结构尝试记录。
 
 Illustrator 语义导出只维护一份 JSX、一份曲线 helper 和一份 `unattended_host.jsx`；macOS AppleScript 与 Windows VBScript/COM 只在运行前内联 helper 与宿主并承担平台启动桥职责，Windows 清单必须带开工板扫描到的 `Illustrator.exe`。盘点前 hide 顶层、`enterOutlineView` 只按一次 menu `"preview"` 并用 `getViewMode` 认 Outline/轮廓，zoom 0.0625。`restoreUnattendedArtwork` 在存 PDF 前执行，任一原可见顶层仍隐藏则抛 `Cannot fully restore artwork layers`，失败走已有印刷层恢复映射，不要说成语义标记问题。关稿 `prepareUnattendedClose` 再 hide+outline+zoom 0.03125。盘点 `eachInventoryPathItem` 走 `layer.pageItems` 并展开 GroupItem/CompoundPathItem；跳过 表/标注/Dimensions/尺寸；每层 remainder 上限 512；空的隐藏集合不要把 fallback 从 `document.pathItems` 闩走。完工信号是本代 `illustrator_result.json`，不是墙钟 Kill；`opening` / `inventory` / `saving_*` / `writing_result` / `closing` 期间禁止 Kill cscript。外层天花 1260 秒。心跳 busy 时新打样单排队，不是 412，也不是围栏。`illustrator-fault.json` 的 `faulted` 只在进程重启后仍有不明文档或 Illustrator 无法再启动时落下。
 

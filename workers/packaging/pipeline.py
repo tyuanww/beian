@@ -43,6 +43,8 @@ MAX_PROPOSAL_PREVIEW_PATHS_PER_LAYER = 512
 MAX_PROPOSAL_PREVIEW_POINTS_PER_PATH = 256
 STRUCTURE_INPUT_CANDIDATES_SCHEMA = "packaging-structure-input-candidates/2"
 STRUCTURE_INPUT_PREVIEW_SCHEMA = "illustrator-layer-preview/1"
+STRUCTURE_SOURCE_RESCAN_FIELD = "structure_source_rescan_sha256"
+ILLUSTRATOR_TIMEOUT_SECONDS = 1260
 ROOT = Path(__file__).resolve().parent
 BLENDER_SCRIPT = ROOT / "blender" / "render_job.py"
 CAMERA_FRAME = ROOT / "camera_frame.py"
@@ -59,6 +61,7 @@ ILLUSTRATOR_AGENT_SERVER = ROOT.parents[1] / "scripts" / "windows" / "illustrato
 DIELINE_SCRIPT = ROOT / "dieline.py"
 RENDER_CONTRACT_SCRIPT = ROOT / "render_contract.py"
 STRUCTURE_V2_FILES = tuple(sorted((ROOT / "structure_v2").glob("*.py")))
+SOURCE_RECOVERY_CODES = ROOT / "structure_v2" / "source_recovery_codes.json"
 
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -73,7 +76,7 @@ from structure_v2 import (  # noqa: E402
     resolve_structure,
     stroke_proposal_clears_face_interiors,
 )
-from structure_v2.artwork import render_flat_pouch_faces  # noqa: E402
+from structure_v2.artwork import render_flat_pouch_faces, validate_proposal_artwork  # noqa: E402
 from structure_v2.factory_layers import flat_pouch_hint, is_print_or_process_plate_layer_name  # noqa: E402
 from structure_v2.flat_pouch import FLAT_POUCH_OUTLINE_UNVERIFIED  # noqa: E402
 from structure_v2.deboss import DebossTextures, render_deboss_textures, supports_deboss  # noqa: E402
@@ -202,6 +205,7 @@ class StructureRecognitionAttempt:
         self.started_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
         self.started = time.perf_counter()
         self.export_elapsed_ms: int | None = None
+        self.mixed_dieline: dict[str, str] | None = None
 
     def record(self, stage: str, outcome: str, *, code: str | None = None, **counts: int) -> None:
         elapsed_ms = round((time.perf_counter() - self.started) * 1000)
@@ -221,6 +225,8 @@ class StructureRecognitionAttempt:
             "code": code,
             **counts,
         }
+        if self.mixed_dieline is not None:
+            event["mixed_dieline"] = self.mixed_dieline
         try:
             save_json(self.path, event)
         except OSError:
@@ -282,6 +288,26 @@ def explicit_proposal_layers(
         if not is_print_or_process_plate_layer_name(item) and item not in normalized:
             normalized.append(item)
     return normalized
+
+
+def _source_rescan_requested(product: Mapping[str, Any], source_sha256: str) -> bool:
+    if STRUCTURE_SOURCE_RESCAN_FIELD not in product:
+        return False
+    if product[STRUCTURE_SOURCE_RESCAN_FIELD] != source_sha256:
+        raise PipelineError(
+            "稿件已变化，请重新识别结构",
+            code="packaging_structure_selection_stale",
+            cause="source rescan is not bound to the current source SHA-256",
+            fix="从当前任务详情重新发起原稿识别",
+        )
+    if any(key in product for key in ("proposal_layers", "structure_sidecar", "artwork_pdf")):
+        raise PipelineError(
+            "原稿识别与已选结构冲突，请重新识别",
+            code="packaging_structure_selection_invalid",
+            cause="source rescan cannot include selected layers or derived artifacts",
+            fix="从当前任务详情重新发起原稿识别",
+        )
+    return True
 
 
 def structure_input_candidates(
@@ -967,7 +993,7 @@ def run_illustrator_fallback(
         "attempt_id": uuid.uuid4().hex,
     }
     save_json(config_path, worker_config)
-    timeout_seconds = int(illustrator_config.get("timeout_seconds", 1260))
+    timeout_seconds = int(illustrator_config.get("timeout_seconds", ILLUSTRATOR_TIMEOUT_SECONDS))
     command = [
         sys.executable,
         str(ILLUSTRATOR_WORKER),
@@ -1059,6 +1085,13 @@ def illustrator_export_failure(
         if item
     ).lower()
 
+    if agent_code == "packaging_structure_selection_stale":
+        return PipelineError(
+            "稿件已变化，请重新识别结构",
+            code=agent_code,
+            cause=cause,
+            fix="从当前任务详情重新发起原稿识别",
+        )
     if (
         agent_code == "illustrator_documents_open"
         or "illustrator_documents_open" in lowered
@@ -1126,7 +1159,7 @@ def illustrator_export_failure(
             cause=cause,
             fix="在杭州电脑设置页重新扫描 Illustrator 后再打样",
         )
-    if agent_code == "illustrator_timeout" or returncode == 3 or "timed out" in lowered or "timeout" in lowered:
+    if agent_code in {"illustrator_timeout", "illustrator_save_timeout"} or returncode == 3 or "timed out" in lowered or "timeout" in lowered:
         return PipelineError(
             "这一单处理超时，请稍后重试",
             code="illustrator_timeout",
@@ -1232,8 +1265,10 @@ def run_illustrator_structure_export(
     source_sha256: str | None = None,
     allow_mixed_dieline: bool = False,
     attempt_id: str | None = None,
+    source_rescan: bool = False,
+    mixed_dieline_only: bool = False,
 ) -> dict[str, Any]:
-    """V2 exporter is explicit and object-level; legacy fallback stays unchanged."""
+    """Export a primary structure or a separate mixed dieline candidate."""
     app_path = Path(
         illustrator_config.get("application", str(DEFAULT_ILLUSTRATOR_APP))
     ).expanduser().resolve()
@@ -1261,7 +1296,10 @@ def run_illustrator_structure_export(
             cause="print_layers must be a non-empty list",
             fix="在对应包装模板中声明稿件现有的顶层印刷图层，再重新打样",
         )
+    attempt_id = attempt_id or uuid.uuid4().hex
     normalized_dir = project_dir / "illustrator_semantic"
+    if mixed_dieline_only:
+        normalized_dir /= f"mixed-{attempt_id}"
     normalized_dir.mkdir(parents=True, exist_ok=True)
     config_path = normalized_dir / "illustrator_input.json"
     result_path = normalized_dir / "illustrator_result.json"
@@ -1288,21 +1326,28 @@ def run_illustrator_structure_export(
         "structure_json": str(normalized_dir / "structure.json"),
         "result_json": str(result_path),
         "debug_log": str(normalized_dir / "jsx_debug.log"),
-        "attempt_id": attempt_id or uuid.uuid4().hex,
+        "attempt_id": attempt_id,
         "semantic_assignments": semantic_assignments or {},
         "proposal_layers": [str(value) for value in (proposal_layers or []) if str(value).strip()],
         "print_layers": normalized_print_layers,
     }
-    mixed_paths = {
-        "mixed_structure_json": normalized_dir / f"mixed-{worker_config['attempt_id']}.json",
-        "mixed_print_pdf": normalized_dir / f"mixed-{worker_config['attempt_id']}.pdf",
-    }
-    if allow_mixed_dieline and not proposal_layers and not semantic_assignments:
+    mixed_paths = {}
+    if source_rescan:
+        worker_config["source_rescan"] = True
+    if mixed_dieline_only:
+        worker_config["mixed_dieline_only"] = True
+        worker_config.pop("full_pdf")
+        worker_config["print_pdf"] = str(normalized_dir / f"mixed-{attempt_id}.pdf")
+    else:
+        worker_config["deboss_pdf"] = str(normalized_dir / f"deboss-{attempt_id}.pdf")
+    if allow_mixed_dieline and not source_rescan and not proposal_layers and not semantic_assignments:
+        mixed_paths = {
+            "mixed_structure_json": normalized_dir / f"mixed-{attempt_id}.json",
+            "mixed_print_pdf": normalized_dir / f"mixed-{attempt_id}.pdf",
+        }
         worker_config.update({key: str(path) for key, path in mixed_paths.items()})
-    deboss_pdf = normalized_dir / f"deboss-{worker_config['attempt_id']}.pdf"
-    worker_config["deboss_pdf"] = str(deboss_pdf)
     save_json(config_path, worker_config)
-    timeout_seconds = int(illustrator_config.get("timeout_seconds", 1260))
+    timeout_seconds = int(illustrator_config.get("timeout_seconds", ILLUSTRATOR_TIMEOUT_SECONDS))
     process = subprocess.run(
         [
             sys.executable,
@@ -1331,12 +1376,13 @@ def run_illustrator_structure_export(
             stderr=process.stderr,
             result=result,
         )
-    required = ("full_pdf", "print_pdf", "structure_json")
+    if mixed_dieline_only and result.get("success") and result.get("mixed_dieline_found") is False:
+        return {}
+    required = ("print_pdf", "structure_json") if mixed_dieline_only else ("full_pdf", "print_pdf", "structure_json")
     missing = [
         key
         for key in required
-        if not str(result.get(key) or "").strip()
-        or not Path(str(result.get(key))).is_file()
+        if result.get(key) != worker_config[key] or not Path(worker_config[key]).is_file()
     ]
     if not result.get("success") or missing:
         detail = dict(result)
@@ -1349,13 +1395,15 @@ def run_illustrator_structure_export(
             stderr=process.stderr,
             result=detail,
         )
-    if not all(
+    if mixed_dieline_only:
+        return {"mixed_structure_json": result["structure_json"], "mixed_print_pdf": result["print_pdf"]}
+    if not mixed_paths or not all(
         result.get(key) == worker_config.get(key) == str(path) and path.is_file()
         for key, path in mixed_paths.items()
     ):
-        for key in mixed_paths:
+        for key in ("mixed_structure_json", "mixed_print_pdf"):
             result.pop(key, None)
-    if result.get("deboss_pdf") != str(deboss_pdf) or not deboss_pdf.is_file():
+    if result.get("deboss_pdf") != worker_config["deboss_pdf"] or not Path(worker_config["deboss_pdf"]).is_file():
         result.pop("deboss_pdf", None)
     return result
 
@@ -1396,15 +1444,15 @@ def _bound_deboss_plate(
 def _resolve_mixed_dieline(
     source: Path,
     export: dict[str, Any],
-    cache_dir: Path,
-) -> tuple[ResolutionResult, Path, Path] | None:
+    project_dir: Path,
+) -> tuple[ResolutionResult, Path, Path, Path] | None:
     mixed_structure = export.get("mixed_structure_json")
     mixed_artwork = export.get("mixed_print_pdf")
     if not mixed_structure or not mixed_artwork:
         return None
     sidecar = Path(mixed_structure)
     artwork = Path(mixed_artwork)
-    resolution = resolve_structure(source, sidecar=sidecar, cache_dir=cache_dir)
+    resolution = resolve_structure(source, sidecar=sidecar, cache_dir=project_dir / "structure_cache")
     topology = resolution.topology or {}
     proposals = topology.get("net_proposals", [])
     diagnostics = topology.get("proposal_diagnostics", {})
@@ -1425,7 +1473,62 @@ def _resolve_mixed_dieline(
         return None
     if not stroke_proposal_clears_face_interiors(structure, face_points):
         return None
-    return resolution, sidecar, artwork
+    try:
+        validate_proposal_artwork(artwork, structure["source"].get("page_size"), face_points)
+        preview = render_pdf_thumbnail(artwork, project_dir / "structure_preview", width_px=5_600)
+    except (ArtworkMappingError, PipelineError, OSError):
+        return None
+    return resolution, sidecar, artwork, preview
+
+
+def _can_resolve_mixed_dieline(resolution: ResolutionResult, source_rescan: bool) -> bool:
+    if resolution.status != "review_required" or (resolution.topology or {}).get("net_proposals"):
+        return False
+    if source_rescan:
+        return resolution.code in json.loads(SOURCE_RECOVERY_CODES.read_text(encoding="utf-8"))
+    return resolution.code == "structure_semantics_missing"
+
+
+def _rescan_mixed_dieline(
+    source: Path,
+    source_sha256: str,
+    project_dir: Path,
+    print_layers: list[str] | None,
+    illustrator_config: dict[str, Any],
+    started: float,
+    attempt: StructureRecognitionAttempt,
+) -> tuple[ResolutionResult, Path, Path, Path] | None:
+    # Leave time to publish the primary diagnosis even if the alternate bridge is slow.
+    timeout = int(illustrator_config.get("timeout_seconds", ILLUSTRATOR_TIMEOUT_SECONDS))
+    remaining = int(timeout - (time.perf_counter() - started)) - 60
+    if sys.platform == "win32":
+        # The pipe client can wait this long to connect and again for its reply.
+        remaining //= 2
+    if remaining < 60:
+        attempt.mixed_dieline = {"outcome": "skipped", "code": "time_budget_exhausted"}
+        return None
+    attempt.record("mixed_dieline_export", "running")
+    try:
+        export = run_illustrator_structure_export(
+            source,
+            project_dir,
+            {**illustrator_config, "timeout_seconds": remaining},
+            print_layers=print_layers,
+            source_sha256=source_sha256,
+            source_rescan=True,
+            mixed_dieline_only=True,
+        )
+    except (OSError, PipelineError) as error:
+        code = error.code if isinstance(error, PipelineError) else "illustrator_export_error"
+        attempt.mixed_dieline = {"outcome": "failed", "code": code}
+        if code == "packaging_structure_selection_stale":
+            attempt.record("mixed_dieline_export", "failed", code=code)
+            raise
+        return None
+    mixed = _resolve_mixed_dieline(source, export, project_dir)
+    outcome = "accepted" if mixed is not None else "rejected" if export else "unavailable"
+    attempt.mixed_dieline = {"outcome": outcome}
+    return mixed
 
 
 def preflight_product_v2(
@@ -1442,13 +1545,15 @@ def preflight_product_v2(
         raise PipelineError(f"找不到AI文件：{source}")
     if not template_path.is_file():
         raise PipelineError(f"找不到渲染配置：{template_path}")
+    source_sha256 = file_sha256(source)
+    source_rescan = _source_rescan_requested(product, source_sha256)
+    semantic_assignments = product.get("semantic_assignments")
     template = load_json(template_path)
     code = str(product["code"])
     slug = str(product["slug"])
     project_dir = (output_root / code).resolve()
     assets_dir = project_dir / "assets"
     project_dir.mkdir(parents=True, exist_ok=True)
-    source_sha256 = file_sha256(source)
 
     sidecar_value = product.get("structure_sidecar")
     structure_sidecar = resolve_from(manifest_dir, sidecar_value) if sidecar_value else None
@@ -1477,12 +1582,13 @@ def preflight_product_v2(
                 source,
                 project_dir,
                 illustrator_config,
-                semantic_assignments=product.get("semantic_assignments"),
+                semantic_assignments=semantic_assignments,
                 proposal_layers=proposal_layers,
                 print_layers=template.get("print_layers"),
                 source_sha256=source_sha256,
                 allow_mixed_dieline=structure_sidecar is None,
                 attempt_id=attempt.id,
+                source_rescan=source_rescan,
             )
         except Exception as error:
             code = error.code if isinstance(error, PipelineError) else "illustrator_export_error"
@@ -1542,10 +1648,22 @@ def preflight_product_v2(
         flat_hint=flat_hint,
     )
     mixed = None
-    if illustrator_result is not None and resolution.code == "structure_semantics_missing":
-        mixed = _resolve_mixed_dieline(source, illustrator_result, project_dir / "structure_cache")
+    artwork_preview = None
+    if attempt is not None and not semantic_assignments and _can_resolve_mixed_dieline(resolution, source_rescan):
+        if source_rescan:
+            mixed = _rescan_mixed_dieline(
+                source, source_sha256, project_dir, template.get("print_layers"), illustrator_config, started, attempt,
+            )
+        elif illustrator_result is not None:
+            mixed = _resolve_mixed_dieline(source, illustrator_result, project_dir)
         if mixed is not None:
-            resolution, structure_sidecar, artwork_pdf = mixed
+            resolution, structure_sidecar, artwork_pdf, artwork_preview = mixed
+    if source_rescan:
+        try:
+            current_sha256 = file_sha256(source)
+        except FileNotFoundError:
+            current_sha256 = ""
+        _source_rescan_requested(product, current_sha256)
     candidate_export = illustrator_result
     if mixed is not None and illustrator_result is not None:
         candidate_export = {**illustrator_result, "proposal_layer_candidates": []}
@@ -1596,7 +1714,7 @@ def preflight_product_v2(
             "outputs": {},
         }
     if resolution.status != "ready" or resolution.resolved is None:
-        artwork_preview = render_pdf_thumbnail(
+        artwork_preview = artwork_preview or render_pdf_thumbnail(
             artwork_pdf,
             project_dir / "structure_preview",
             width_px=5_600,
@@ -2774,6 +2892,7 @@ def main() -> int:
         for product, job in zip(products, jobs):
             prepared = dict(product)
             if job.get("structure_engine") == "v2":
+                prepared.pop(STRUCTURE_SOURCE_RESCAN_FIELD, None)
                 prepared["structure_sidecar"] = job["normalized_structure_sidecar"]
                 prepared["artwork_pdf"] = job["normalized_print_pdf"]
             prepared_products.append(prepared)

@@ -251,9 +251,15 @@ def main() -> int:
         print(f"Illustrator export config rejected: {request_error}", file=sys.stderr)
         return 2
     unfolded = config.get("request_kind") in {"unfolded_print", "native_text"}
-    output_keys = ["print_pdf", "result_json", "close_json"] if unfolded else ["full_pdf", "print_pdf", "result_json"]
-    if not unfolded and config.get("structure_json"):
-        output_keys.append("structure_json")
+    mixed_dieline_only = config.get("mixed_dieline_only") is True
+    if mixed_dieline_only:
+        output_keys = ["print_pdf", "result_json", "structure_json"]
+    elif unfolded:
+        output_keys = ["print_pdf", "result_json", "close_json"]
+    else:
+        output_keys = ["full_pdf", "print_pdf", "result_json"]
+        if config.get("structure_json"):
+            output_keys.append("structure_json")
     for key in output_keys:
         Path(config[key]).parent.mkdir(parents=True, exist_ok=True)
 
@@ -433,13 +439,11 @@ def main() -> int:
     if not result.get("success"):
         print(json.dumps(result, ensure_ascii=False), file=sys.stderr)
         return 4
-    required_outputs = ["full_pdf", "print_pdf"]
-    if config.get("structure_json"):
-        required_outputs.append("structure_json")
-    for key in required_outputs:
-        if not Path(result[key]).is_file():
-            print(f"Illustrator did not create {key}: {result[key]}", file=sys.stderr)
-            return 5
+    if not mixed_dieline_only or result.get("mixed_dieline_found") is not False:
+        for key in output_keys:
+            if key != "result_json" and not Path(result[key]).is_file():
+                print(f"Illustrator did not create {key}: {result[key]}", file=sys.stderr)
+                return 5
     print(json.dumps(result, ensure_ascii=False))
     return 0
 
