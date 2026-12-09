@@ -800,10 +800,10 @@ export const api = {
     invalidateGetCache();
     return request<MockupJob>(`/api/mockups/${id}`);
   },
-  selectMockupStructureInput: (id: string, candidateIds: string[]) =>
+  selectMockupStructureInput: (id: string, candidateIds: string[], retryStartedAt?: string | null) =>
     request<MockupJob>(`/api/mockups/${id}/structure/input`, {
       method: "POST",
-      body: JSON.stringify({ candidate_ids: candidateIds }),
+      body: JSON.stringify({ candidate_ids: candidateIds, retry_started_at: retryStartedAt }),
     }),
   confirmMockupStructure: (
     id: string,

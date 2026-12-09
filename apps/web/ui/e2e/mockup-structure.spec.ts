@@ -188,13 +188,10 @@ test("无显式语义时已登录账号可多选本稿候选层并重跑同一�
   await expect(submit).toBeEnabled();
   await page.getByText("折线", { exact: true }).click();
   await expect(page.locator(`.structure-input-layer-map [data-candidate-id="${creaseId}"].is-selected`)).toHaveCount(1);
-  await page.getByRole("button", { name: "放大结构预览" }).click();
-  await expect(page.getByText("150%", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "放大结构预览" }).click();
-  await expect(page.getByText("200%", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "适应结构预览" }).click();
-  await expect(page.getByText("100%", { exact: true })).toBeVisible();
-  await expect(page.getByRole("button", { name: "缩小结构预览" })).toBeDisabled();
+  const toolbar = page.getByRole("group", { name: "展开图缩放" });
+  const zoom = toolbar.getByRole("status");
+  await toolbar.getByRole("button", { name: "放大展开图" }).click();
+  await expect.poll(async () => Number.parseInt(await zoom.innerText(), 10)).toBeGreaterThan(100);
   await expect(submit).toBeInViewport({ ratio: 1 });
   await submit.click();
 
@@ -203,6 +200,76 @@ test("无显式语义时已登录账号可多选本稿候选层并重跑同一�
     (call) => call.method === "POST" && call.path === `/api/mockups/${mockup.id}/structure/input`,
   );
   expect(selection?.body).toEqual({ candidate_ids: [cutId, creaseId] });
+});
+
+test("旧单用原刀版重新识别，缩放拖动后仍可以提交", async ({ page, syntheticApi }) => {
+  await page.setViewportSize({ width: 1366, height: 700 });
+  const cutId = "proposal-layer-1111111111111111";
+  const mockup: SyntheticMockup = {
+    id: "abcdef123457",
+    title: "旧花盒打样",
+    status: "review_required",
+    job_status: "waiting_input",
+    job_started_at: "2026-11-24T09:00:00.000Z",
+    structure_status: "review_required",
+    structure_code: "structure_box_net_missing",
+    files: [],
+    structure_input: {
+      schema: "packaging-structure-input-candidates/2",
+      image_url: ARTWORK,
+      proposal_layers: [
+        { id: cutId, name: "刀版", stroke_only_path_count: 104 },
+        { id: "proposal-layer-2222222222222222", name: "表格", stroke_only_path_count: 6 },
+      ],
+      selected_ids: [cutId],
+      truncated: false,
+      preview: {
+        schema: "illustrator-layer-preview/1",
+        page_size_points: [160, 90],
+        layers: [{
+          candidate_id: cutId,
+          paths: [{ closed: false, points: [[10, 20, 10, 20, 10, 20], [140, 20, 140, 20, 140, 20]] }],
+          truncated: false,
+        }],
+      },
+    },
+  };
+  syntheticApi.mockups.push(mockup);
+  await page.goto(`/mockup/${mockup.id}`);
+  const toolbar = page.getByRole("group", { name: "展开图缩放" });
+  const zoom = toolbar.getByRole("status");
+  const viewport = page.getByRole("region", { name: "查看结构图层预览" });
+  const artwork = viewport.getByRole("img", { name: "当前稿件与所选图层" });
+  await expect(page.getByRole("checkbox", { name: /刀版/ })).toBeChecked();
+  await expect(page.getByRole("checkbox", { name: /表格/ })).not.toBeChecked();
+  await expect(toolbar.getByRole("button", { name: "整图" })).toHaveAttribute("aria-pressed", "true");
+  await toolbar.getByRole("button", { name: "缩小展开图" }).click();
+  await expect.poll(async () => Number.parseInt(await zoom.innerText(), 10)).toBeLessThan(100);
+  await toolbar.getByRole("button", { name: "整图" }).click();
+  await expect(zoom).toHaveText("100%");
+  await viewport.hover();
+  await page.mouse.wheel(0, -480);
+  await expect.poll(async () => Number.parseInt(await zoom.innerText(), 10)).toBeGreaterThan(140);
+  const beforeDrag = await artwork.boundingBox();
+  expect(beforeDrag).not.toBeNull();
+  await viewport.hover();
+  await page.mouse.down();
+  const frame = (await viewport.boundingBox())!;
+  await page.mouse.move(frame.x + frame.width / 2 + 32, frame.y + frame.height / 2 + 24, { steps: 6 });
+  await page.mouse.up();
+  const afterDrag = await artwork.boundingBox();
+  expect(afterDrag!.x - beforeDrag!.x).toBeGreaterThan(15);
+  await expect(artwork.locator(`[data-candidate-id="${cutId}"].is-selected`)).toHaveCount(1);
+  const submit = page.getByRole("button", { name: "按当前图层重新识别" });
+  await expect(submit).toBeInViewport({ ratio: 1 });
+  await submit.click();
+  await expect(page.getByText("正在生成，可离开页面。")).toBeVisible();
+  const selection = syntheticApi.calls.filter(
+    (call) => call.method === "POST" && call.path === `/api/mockups/${mockup.id}/structure/input`,
+  );
+  expect(selection.map((call) => call.body)).toEqual([{
+    candidate_ids: [cutId], retry_started_at: "2026-11-24T09:00:00.000Z",
+  }]);
 });
 
 test("只有工艺板时可预览分层路径，无法提交结构层", async ({ page, syntheticApi }) => {

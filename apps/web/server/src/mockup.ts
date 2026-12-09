@@ -1119,6 +1119,7 @@ function publicStructureInput(job: MockupJob, resolution: StructureResolution | 
 export function prepareStructureInputSelection(
   job: MockupJob,
   candidateIds: unknown,
+  retryCurrent = false,
 ): { job: MockupJob; changed: boolean } {
   if (job.flat_pouch_faces || job.structure_status !== "review_required" || job.job_status !== "waiting_input") {
     throw Object.assign(new Error("这单当前没有待选择的包装结构层"), { status: 409 });
@@ -1143,7 +1144,8 @@ export function prepareStructureInputSelection(
   }
   const normalizedIds = selected.map((candidate) => candidate.id);
   if (
-    Array.isArray(job.structure_input_selection_ids)
+    !retryCurrent
+    && Array.isArray(job.structure_input_selection_ids)
     && job.structure_input_selection_ids.length === normalizedIds.length
     && job.structure_input_selection_ids.every((id, index) => id === normalizedIds[index])
   ) {

@@ -190,7 +190,7 @@ type NodeBindings = HttpBindings | Http2Bindings;
 type Env = { Bindings: NodeBindings; Variables: { session: Session; uploadTrace?: UploadTrace } };
 
 const app = new Hono<Env>();
-const VERSION = "0.31.1.41";
+const VERSION = "0.31.1.42";
 
 const STRUCTURE_INPUT_BODY_BYTES = 16 * 1024;
 
@@ -1091,14 +1091,18 @@ app.post(
   }),
   async (c) => {
     const id = assertTid(c.req.param("id"));
-    const body = (await c.req.json().catch(() => ({}))) as { candidate_ids?: unknown };
-    const candidateIds = body.candidate_ids;
+    const rawBody: unknown = await c.req.json().catch(() => ({}));
+    const body = rawBody && typeof rawBody === "object" ? rawBody : {};
+    const candidateIds = "candidate_ids" in body ? body.candidate_ids : undefined;
+    const retryStartedAt = "retry_started_at" in body ? body.retry_started_at : undefined;
+    const retryCurrent = retryStartedAt !== undefined;
     if (
       !Array.isArray(candidateIds)
       || candidateIds.length < 1
       || candidateIds.length > 16
       || candidateIds.some((value) => typeof value !== "string" || !/^proposal-layer-[0-9a-f]{16}$/.test(value))
       || new Set(candidateIds).size !== candidateIds.length
+      || (retryCurrent && retryStartedAt !== null && typeof retryStartedAt !== "string")
     ) {
       throw new ApiProblem(
         400,
@@ -1124,11 +1128,18 @@ app.post(
         "这单当前没有待选择的包装结构层",
       );
     }
+    if (retryCurrent && (!sameSelection || (job.job_started_at ?? null) !== retryStartedAt)) {
+      throw new ApiProblem(
+        409,
+        "packaging_structure_selection_stale",
+        "结构识别结果已变化，请刷新后重试",
+      );
+    }
     beginStructureConfirmation(job);
     try {
       let selection: ReturnType<typeof prepareStructureInputSelection>;
       try {
-        selection = prepareStructureInputSelection(job, candidateIds);
+        selection = prepareStructureInputSelection(job, candidateIds, retryCurrent);
       } catch (error) {
         const status = Number((error as { status?: number }).status);
         if (status === 400 || status === 409) {
