@@ -851,7 +851,8 @@ export function MockupJobPage({
   const generation=job?.current_render_generation_id || job?.studio_relit_at || job?.job_finished_at || job?.created_at || "";
   const whiteA = job?.files?.find((file) => file.key === "white_a");
   const whiteB = job?.files?.find((file) => file.key === "white_b");
-  const downloads = useStudioStillDownloads(jobId, studioActor, job?.id === jobId && job.status === "done");
+  const flatPouch = Boolean(job?.flat_pouch_faces);
+  const downloads = useStudioStillDownloads(jobId, studioActor, job?.id === jobId && job.status === "done" && !flatPouch);
   const showStudioHud = downloads.preparing && (!hud || hud === FULL_UPGRADE_NOTICE);
   const displayedHud = showStudioHud ? STUDIO_DOWNLOAD_PREPARING : hud;
   const groundA = job?.files?.find((file) => file.key === "white_a_ground");
@@ -1004,7 +1005,9 @@ export function MockupJobPage({
           if (announced.current === key) return;
           announced.current = key;
           if (next.status === "failed") message.error(mockupFailReason(next.error || next.job_error));
-          else if (next.status === "done") message.success("生成完成。请查看立体效果和印刷面。");
+          else if (next.status === "done") message.success(next.flat_pouch_faces
+            ? "生成完成。可查看和下载片装平面图。"
+            : "生成完成。请查看立体效果和印刷面。");
         })
         .catch((err: unknown) => {
           if (cancelled) return;
@@ -1082,14 +1085,15 @@ export function MockupJobPage({
     );
   }
 
-  if (job.structure_status === "review_required" || job.structure_status === "unsupported") {
+  const flatFrontPending = job.status === "review_required" && job.flat_pouch_faces === 2;
+  if (flatFrontPending || job.structure_status === "review_required" || job.structure_status === "unsupported") {
     return (
       <section className="mockup-sheet is-structure-confirm">
         <header className="page-head">
           <div>
             <h1 className="page-title">{mockTitle(job)}</h1>
             <p className="page-lead">
-              {canAdmin && job.structure_input?.proposal_layers.length
+              {flatFrontPending ? "待选正面。" : canAdmin && job.structure_input?.proposal_layers.length
                 && !(job.structure_preview?.net_proposals || []).length
                 ? "请选择刀线所在图层。"
                 : job.structure_status === "review_required" && (job.structure_preview?.net_proposals || []).length
@@ -1116,13 +1120,13 @@ export function MockupJobPage({
   const hasPpt = (job.files || []).some((f) => f.key === "ppt");
   const grounded = jobHasGround(job.files);
   const viewId = `mockup-result-${job.id}`;
-  const showStudio = view === "studio";
+  const showStudio = !flatPouch && view === "studio";
   const boundAssetsReady=!job.render_generation_capabilities || Boolean(job.current_render_generation_id);
   const readFaces = listedReadFaces(job.files || []);
   const missingRequired = (["front", "back", "left", "right"] as const).filter((role) => !readFaces.includes(role));
   const canRepairPrint = Boolean(job.can_repair_print_faces);
   const repairFailed = job.print_faces_repair?.status === "failed";
-  const showPrintAlert = job.status === "done" && (missingRequired.length > 0 || repairPending || repairFailed);
+  const showPrintAlert = !flatPouch && job.status === "done" && (missingRequired.length > 0 || repairPending || repairFailed);
   const printAlertCopy = repairFailed ? "印刷面生成失败，请重试。" : canRepairPrint && canCreate
     ? "缺少印刷面图，可重新生成。"
     : canCreate
@@ -1211,8 +1215,8 @@ export function MockupJobPage({
         </div>
       ) : null}
 
-      <MockupViewTabs id={viewId} label="打样内容" tabs={RESULT_TABS} active={view} onChange={setView} />
-      <div className="mockup-result-panel" role="tabpanel" aria-labelledby={`${viewId}-tab-studio`} hidden={!showStudio}>
+      {!flatPouch ? <MockupViewTabs id={viewId} label="打样内容" tabs={RESULT_TABS} active={view} onChange={setView} /> : null}
+      {!flatPouch ? <div className="mockup-result-panel" role="tabpanel" aria-labelledby={`${viewId}-tab-studio`} hidden={!showStudio}>
         {job.render_generation_capabilities ? <RenderVersions key={job.id} job={job} open={versionsOpen}
           productLight={productLight} backgroundLight={backgroundLight} onJob={setJob} /> : null}
         <div className="mockup-backdrop-switch">
@@ -1373,8 +1377,9 @@ export function MockupJobPage({
           whiteA && boundAssetsReady ? studioDownloadFor(downloads.entries, { generation, fileKey: "white_a", backdrop, productLight, backgroundLight }) : undefined,
           whiteB && boundAssetsReady ? studioDownloadFor(downloads.entries, { generation, fileKey: "white_b", backdrop, productLight, backgroundLight }) : undefined,
         ]} />
-      </div>
-      <div className="mockup-result-panel" role="tabpanel" aria-labelledby={`${viewId}-tab-print`} hidden={showStudio}>
+      </div> : null}
+      <div className="mockup-result-panel" role={flatPouch ? undefined : "tabpanel"}
+        aria-labelledby={flatPouch ? undefined : `${viewId}-tab-print`} hidden={showStudio}>
         <MockupPrintView key={job.id} job={job} active={!showStudio} canCreate={canCreate}
           submitting={unfoldedSubmitting} error={unfoldedError} onRequest={() => void requestUnfolded()}
           onDownload={() => notice(downloadHudLine("印刷面"))} />

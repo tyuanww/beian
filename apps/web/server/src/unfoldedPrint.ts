@@ -13,6 +13,7 @@ const UNFOLDED_REASON = {
   close_unconfirmed: "close_unconfirmed",
   export_failed: "export_failed",
   busy: "busy",
+  flat_pouch: "flat_pouch",
 } as const;
 
 export type UnfoldedReason = (typeof UNFOLDED_REASON)[keyof typeof UNFOLDED_REASON];
@@ -27,6 +28,7 @@ export const UNFOLDED_MESSAGE: Record<UnfoldedReason, string> = {
   close_unconfirmed: "Illustrator 还没有确认关闭，净版先不算做好。",
   export_failed: "净版展开没有做成，请稍后再试。",
   busy: "这单还有别的打样动作，暂时不能做净版展开。",
+  flat_pouch: "这单只提供片装平面图。",
 };
 
 export const UNFOLDED_PROTOCOL = "beian.illustrator.export/2";

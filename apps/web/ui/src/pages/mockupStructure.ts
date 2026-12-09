@@ -1,13 +1,11 @@
-import { ApiError, type MockupJob } from "../api";
+import { ApiError, type MockupJob, type MockupStructureConfirmation } from "../api";
 import { customerCopy } from "./customerCopy";
 
 export type StructureNetProposal = NonNullable<MockupJob["structure_preview"]>["net_proposals"][number];
 export type StructureInput = NonNullable<MockupJob["structure_input"]>;
-export type StructureAnchor = {
-  proposal_id: string;
-  front_face_id: string;
-  quarter_turns: 0 | 1 | 2 | 3;
-};
+type StructureLayer = StructureInput["proposal_layers"][number];
+const INCLUDED_PLATE_MARKERS = ["印刷", "激凹", "击凹", "击凸", "哑油", "垫白", "丝印", "注塑", "漏银", "烫"];
+export type StructureAnchor = Extract<MockupStructureConfirmation, { anchor: unknown }>["anchor"];
 
 type IllustratorPreviewPath = NonNullable<StructureInput["preview"]>["layers"][number]["paths"][number];
 
@@ -45,40 +43,52 @@ export function illustratorLayerPreviewD(paths: IllustratorPreviewPath[]): strin
   return paths.map(illustratorPreviewPathD).filter(Boolean).join(" ");
 }
 
+export function structureInputLayers(input: StructureInput) {
+  const previewPlates = input.preview_plates || [];
+  const platesByName = new Map(previewPlates.map((plate) => [plate.name, plate]));
+  const plateIds = new Set(previewPlates.map((plate) => plate.id));
+  const candidates = input.proposal_layers.filter((candidate) => {
+    if (plateIds.has(candidate.id)) return false;
+    if (!INCLUDED_PLATE_MARKERS.some((marker) => candidate.name.includes(marker))) return true;
+    if (!platesByName.has(candidate.name)) {
+      platesByName.set(candidate.name, { id: candidate.id, name: candidate.name });
+    }
+    return false;
+  });
+  return { candidates, plates: [...platesByName.values()] };
+}
+
 export function selectedStructureLayerIds(input: StructureInput, selectedIds: string[]): string[] {
   const selected = new Set(selectedIds);
-  return input.proposal_layers
+  return structureInputLayers(input).candidates
     .filter((candidate) => selected.has(candidate.id))
     .slice(0, 16)
     .map((candidate) => candidate.id);
 }
 
-function uniqueProposalLayerByName(input: StructureInput, name: string) {
-  const hits = input.proposal_layers.filter((candidate) => candidate.name === name);
+function uniqueProposalLayerByName(candidates: StructureLayer[], name: string) {
+  const hits = candidates.filter((candidate) => candidate.name === name);
   return hits.length === 1 ? hits[0] : undefined;
 }
 
-function uniqueFactoryKnifeLayer(input: StructureInput) {
-  const knives = input.proposal_layers.filter((candidate) => candidate.name === "刀版" || candidate.name === "刀线");
-  const names = new Set(knives.map((candidate) => candidate.name));
-  if (names.size !== 1 || knives.length !== 1) return undefined;
+function uniqueFactoryKnifeLayer(candidates: StructureLayer[]) {
+  const knives = candidates.filter((candidate) => candidate.name === "刀版" || candidate.name === "刀线");
+  if (knives.length !== 1) return undefined;
   return knives[0];
 }
 
 export function defaultStructureLayerIds(input: StructureInput): string[] {
   if (input.selected_ids.length) return selectedStructureLayerIds(input, input.selected_ids);
-  const cut = uniqueProposalLayerByName(input, "上刀线") || uniqueFactoryKnifeLayer(input);
-  const print = uniqueProposalLayerByName(input, "印刷");
-  const ids: string[] = [];
-  if (cut) ids.push(cut.id);
-  if (cut && print) ids.push(print.id);
-  return selectedStructureLayerIds(input, ids);
+  const { candidates } = structureInputLayers(input);
+  const cut = uniqueProposalLayerByName(candidates, "上刀线") || uniqueFactoryKnifeLayer(candidates);
+  return cut ? [cut.id] : [];
 }
 
 export function shouldAutoSubmitStructureLayers(input: StructureInput): boolean {
   if (input.selected_ids.length) return false;
-  if (!defaultStructureLayerIds(input).length) return false;
-  return Boolean(uniqueProposalLayerByName(input, "上刀线")) || input.proposal_layers.length === 1;
+  const { candidates } = structureInputLayers(input);
+  return Boolean(uniqueProposalLayerByName(candidates, "上刀线"))
+    || (candidates.length === 1 && Boolean(uniqueFactoryKnifeLayer(candidates)));
 }
 
 export function sameStructureLayerSelection(input: StructureInput, selectedIds: string[]): boolean {
@@ -208,19 +218,98 @@ export function structureProposalHasRealPolygons(
 
 export function structureViewBox(
   faces: NonNullable<MockupJob["structure_preview"]>["faces"],
-): [number, number, number, number] {
+): ArtworkViewBox {
   if (!faces.length) return [0, 0, 1, 1];
   const left = Math.min(...faces.map((face) => face.bounds_mm[0]));
   const top = Math.min(...faces.map((face) => face.bounds_mm[1]));
   const right = Math.max(...faces.map((face) => face.bounds_mm[2]));
   const bottom = Math.max(...faces.map((face) => face.bounds_mm[3]));
+  return paddedArtworkBounds(left, top, right, bottom);
+}
+
+type ArtworkViewBox = [number, number, number, number];
+
+function paddedArtworkBounds(left: number, top: number, right: number, bottom: number): ArtworkViewBox {
   const pad = Math.max(2, Math.max(right - left, bottom - top) * 0.04);
   return [left - pad, top - pad, Math.max(1, right - left + 2 * pad), Math.max(1, bottom - top + 2 * pad)];
 }
 
 export function structurePolygonPoints(
-  face: NonNullable<MockupJob["structure_preview"]>["faces"][number],
+  face: Pick<NonNullable<MockupJob["structure_preview"]>["faces"][number], "id" | "points_mm">,
 ): string | null {
   if (!face.points_mm?.length) return null;
   return face.points_mm.map(([x, y]) => `${x},${y}`).join(" ");
+}
+
+type FrontFace = {
+  id: string;
+  outline: string | null;
+  center: readonly [number, number];
+  choice?: { label: string; actionLabel: string; confirmation: MockupStructureConfirmation | null };
+};
+
+export type FrontConfirmationMap = {
+  faces: FrontFace[];
+  viewBox: ArtworkViewBox;
+};
+
+function centeredFrontViewBox(facesBox: ArtworkViewBox, pageSize?: readonly [number, number]): ArtworkViewBox {
+  if (!pageSize) return facesBox;
+  const [left, top, width, height] = facesBox;
+  const centerX = left + width / 2;
+  const centerY = top + height / 2;
+  // Keep the full artboard within the preview, including print marks outside the dieline.
+  const halfWidth = Math.max(width / 2, centerX, pageSize[0] - centerX);
+  const halfHeight = Math.max(height / 2, centerY, pageSize[1] - centerY);
+  return [centerX - halfWidth, centerY - halfHeight, 2 * halfWidth, 2 * halfHeight];
+}
+
+export function cartonFrontMaps(
+  preview: NonNullable<MockupJob["structure_preview"]>,
+  proposals: StructureNetProposal[],
+): FrontConfirmationMap[] {
+  return proposals.map((proposal) => {
+    const faces = preview.faces.filter((face) => proposal.face_ids.includes(face.id));
+    return {
+      viewBox: centeredFrontViewBox(structureViewBox(faces), preview.page_size_mm),
+      faces: faces.map((face) => {
+        const index = proposal.body_face_ids.indexOf(face.id);
+        const label = `${String.fromCharCode(65 + index)} 面`;
+        const turn = preferredStructureTurn(proposal, face.id);
+        const anchor = turn === null ? null : selectedStructureAnchor(proposal, face.id, turn);
+        return {
+          id: face.id,
+          outline: structurePolygonPoints(face),
+          center: face.centroid_mm,
+          choice: index < 0 ? undefined : {
+            label,
+            actionLabel: `选择 ${label}作为产品正面`,
+            confirmation: anchor ? { anchor } : null,
+          },
+        };
+      }),
+    };
+  });
+}
+
+export function flatPouchFrontMap(preview: NonNullable<MockupJob["flat_pouch_preview"]>): FrontConfirmationMap {
+  const points = preview.faces.flatMap((face) => face.points_mm);
+  const x = points.map(([x]) => x);
+  const y = points.map(([, y]) => y);
+  const viewBox = points.length
+    ? centeredFrontViewBox(paddedArtworkBounds(Math.min(...x), Math.min(...y), Math.max(...x), Math.max(...y)), preview.page_size_mm)
+    : [0, 0, ...preview.page_size_mm] satisfies ArtworkViewBox;
+  return {
+    viewBox,
+    faces: preview.faces.map((face, index) => {
+      const label = `第 ${index + 1} 面`;
+      const [sumX, sumY] = face.points_mm.reduce(([x, y], [pointX, pointY]) => [x + pointX, y + pointY], [0, 0]);
+      return {
+        id: face.id,
+        outline: structurePolygonPoints(face),
+        center: [sumX / face.points_mm.length, sumY / face.points_mm.length],
+        choice: { label, actionLabel: `选择${label}作为正面`, confirmation: { flat_face: face.id } },
+      };
+    }),
+  };
 }

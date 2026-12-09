@@ -80,6 +80,10 @@ export type SyntheticMockup = {
   render_mutation?: import("../src/api").MockupJob["render_mutation"];
   render_generation_capabilities?: import("../src/api").MockupJob["render_generation_capabilities"];
   has_render_generations?: boolean;
+  flat_pouch_faces?: 1 | 2;
+  flat_pouch_preview?: import("../src/api").MockupJob["flat_pouch_preview"];
+  flat_pouch_front_face?: import("../src/api").MockupJob["flat_pouch_front_face"];
+  front_artwork_layers?: import("../src/api").MockupJob["front_artwork_layers"];
   id: string;
   status: "queued" | "running" | "review_required" | "unsupported" | "done" | "failed";
   title: string;
@@ -733,7 +737,19 @@ async function installSyntheticApi(page: Page, state: SyntheticApi) {
       if (structurePath && method === "POST") {
         const mockup = state.mockups.find((item) => item.id === structurePath[1]);
         if (!mockup) return json(route, { detail: "合成打样不存在" }, 404);
-        const data = (body || {}) as { anchor?: Record<string, unknown> };
+        const data = (body || {}) as { anchor?: Record<string, unknown>; flat_face?: unknown };
+        if (data.flat_face !== undefined) {
+          if (mockup.flat_pouch_faces !== 2 || mockup.status !== "review_required"
+            || (data.flat_face !== "front" && data.flat_face !== "back")) {
+            return json(route, { detail: "袋片正面选择无效" }, 409);
+          }
+          mockup.flat_pouch_front_face = data.flat_face;
+          mockup.status = "done";
+          mockup.job_status = "succeeded";
+          mockup.structure_status = "ready";
+          mockup.flat_pouch_preview = undefined;
+          return json(route, mockup);
+        }
         const proposalId = typeof data.anchor?.proposal_id === "string" ? data.anchor.proposal_id : "";
         const frontFaceId = typeof data.anchor?.front_face_id === "string" ? data.anchor.front_face_id : "";
         const quarterTurns = data.anchor?.quarter_turns;

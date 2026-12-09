@@ -11,6 +11,7 @@ import {
   shouldAutoSubmitStructureLayers,
   selectedStructureAnchor,
   structureConfirmationErrorCopy,
+  structureInputLayers,
   structureIssueCopy,
   structurePolygonPoints,
   structureProposalHasRealPolygons,
@@ -114,11 +115,11 @@ describe("mockup V2 structure UX", () => {
       ...empty,
       proposal_layers: [topCut, crease, print],
     };
-    assert.deepEqual(defaultStructureLayerIds(usual), [topCut.id, print.id]);
+    assert.deepEqual(defaultStructureLayerIds(usual), [topCut.id]);
     assert.equal(shouldAutoSubmitStructureLayers(usual), true);
     assert.deepEqual(
       selectedStructureLayerIds(usual, [usual.preview_plates![0].id, print.id]),
-      [print.id],
+      [],
     );
     const onlyPrint = { ...empty, proposal_layers: [print] };
     assert.deepEqual(defaultStructureLayerIds(onlyPrint), []);
@@ -136,17 +137,40 @@ describe("mockup V2 structure UX", () => {
     assert.equal(shouldAutoSubmitStructureLayers(loneCut), true);
     const otherCut = { id: "proposal-layer-ffffffffffffffff", name: "刀线", stroke_only_path_count: 8 };
     const bothCuts = { ...empty, proposal_layers: [topCut, otherCut, print] };
-    assert.deepEqual(defaultStructureLayerIds(bothCuts), [topCut.id, print.id]);
+    assert.deepEqual(defaultStructureLayerIds(bothCuts), [topCut.id]);
     assert.equal(shouldAutoSubmitStructureLayers(bothCuts), true);
     const board = { ...cut, id: "proposal-layer-bbbbbbbbbbbbbb01", name: "刀版" };
     const boardOnly = { ...empty, proposal_layers: [board, crease, print] };
-    assert.deepEqual(defaultStructureLayerIds(boardOnly), [board.id, print.id]);
+    assert.deepEqual(defaultStructureLayerIds(boardOnly), [board.id]);
     assert.equal(shouldAutoSubmitStructureLayers(boardOnly), false);
     const bothKnives = { ...empty, proposal_layers: [cut, board] };
     assert.deepEqual(defaultStructureLayerIds(bothKnives), []);
     const printOnly = { ...empty, proposal_layers: [print] };
     assert.deepEqual(defaultStructureLayerIds(printOnly), []);
     assert.equal(shouldAutoSubmitStructureLayers(printOnly), false);
+  });
+
+  it("includes historical production plates and lets a saved mixed selection be repaired", () => {
+    const cut = { id: "cut", name: "刀版", stroke_only_path_count: 8 };
+    const print = { id: "print", name: "覆面印刷", stroke_only_path_count: 6 };
+    const foil = { id: "old-foil", name: "烫雅银", stroke_only_path_count: 2 };
+    const deboss = { id: "deboss", name: "击凹版", stroke_only_path_count: 2 };
+    const previewFoil = { id: "new-foil", name: "烫雅银" };
+    const input = {
+      schema: "packaging-structure-input-candidates/2" as const,
+      proposal_layers: [cut, print, foil, deboss],
+      selected_ids: [cut.id, print.id, foil.id],
+      preview_plates: [previewFoil],
+      truncated: false,
+    };
+    assert.deepEqual(structureInputLayers(input), {
+      candidates: [cut],
+      plates: [previewFoil, { id: print.id, name: print.name }, { id: deboss.id, name: deboss.name }],
+    });
+    assert.deepEqual(defaultStructureLayerIds(input), [cut.id]);
+    assert.deepEqual(selectedStructureLayerIds(input, [deboss.id, foil.id, print.id, cut.id]), [cut.id]);
+    assert.equal(sameStructureLayerSelection(input, [cut.id]), false);
+    assert.equal(shouldAutoSubmitStructureLayers({ ...input, selected_ids: [] }), true);
   });
 
   it("distinguishes a human confirmation from a failed mockup", () => {

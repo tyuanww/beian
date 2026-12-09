@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -67,12 +68,14 @@ from structure_v2 import (  # noqa: E402
     ResolutionResult,
     factory_input_hold,
     load_structure,
-    pouch_marker_hint,
     print_layer_failure_message,
     render_face_assets,
     resolve_structure,
     stroke_proposal_clears_face_interiors,
 )
+from structure_v2.artwork import render_flat_pouch_faces  # noqa: E402
+from structure_v2.factory_layers import flat_pouch_hint, is_print_or_process_plate_layer_name  # noqa: E402
+from structure_v2.flat_pouch import FLAT_POUCH_OUTLINE_UNVERIFIED  # noqa: E402
 from structure_v2.deboss import DebossTextures, render_deboss_textures, supports_deboss  # noqa: E402
 from render_contract import (  # noqa: E402
     RenderContractError,
@@ -276,7 +279,7 @@ def explicit_proposal_layers(
             )
         # Illustrator selects layers by exact name. Whitespace is part of that
         # identity; strip is only an emptiness check at the manifest boundary.
-        if item not in normalized:
+        if not is_print_or_process_plate_layer_name(item) and item not in normalized:
             normalized.append(item)
     return normalized
 
@@ -284,6 +287,8 @@ def explicit_proposal_layers(
 def structure_input_candidates(
     illustrator_result: dict[str, Any] | None,
     source_sha256: str,
+    *,
+    allow_plate_only: bool = False,
 ) -> dict[str, Any] | None:
     raw_candidates = (
         illustrator_result.get("proposal_layer_candidates")
@@ -293,6 +298,7 @@ def structure_input_candidates(
     if not isinstance(raw_candidates, list):
         return None
     validated: list[tuple[str, str, int, dict[str, Any]]] = []
+    legacy_plate_rows: list[dict[str, Any]] = []
     display_counts: dict[str, int] = {}
     for raw in raw_candidates[:MAX_PROPOSAL_LAYER_CANDIDATES]:
         if not isinstance(raw, dict):
@@ -310,6 +316,9 @@ def structure_input_candidates(
             or isinstance(count, bool)
             or count < 1
         ):
+            continue
+        if is_print_or_process_plate_layer_name(display_name):
+            legacy_plate_rows.append(raw)
             continue
         validated.append((raw_name, display_name, min(count, 1_000_000), raw))
         display_counts[display_name] = display_counts.get(display_name, 0) + 1
@@ -358,7 +367,11 @@ def structure_input_candidates(
     plate_preview_path_count = 0
     plate_preview_point_count = 0
     raw_plates = illustrator_result.get("preview_plate_candidates")
-    if isinstance(raw_plates, list):
+    if not isinstance(raw_plates, list):
+        raw_plates = []
+    known_plates = {row.get("name") for row in raw_plates if isinstance(row, dict) and isinstance(row.get("name"), str)}
+    raw_plates = [*raw_plates, *(row for row in legacy_plate_rows if row["name"] not in known_plates)]
+    if raw_plates:
         plate_names: dict[str, int] = {}
         plate_rows: list[tuple[str, str, dict[str, Any]]] = []
         for raw in raw_plates[:MAX_PROPOSAL_LAYER_CANDIDATES]:
@@ -393,7 +406,7 @@ def structure_input_candidates(
                 plate_preview_point_count,
             )
             plate_preview_path_count, plate_preview_point_count = consumed
-    if not proposal_layers:
+    if not proposal_layers and not (allow_plate_only and preview_plates):
         return None
     result = {
         "schema": STRUCTURE_INPUT_CANDIDATES_SCHEMA,
@@ -1517,7 +1530,7 @@ def preflight_product_v2(
     if not artwork_pdf.is_file():
         raise PipelineError(f"对象清理后的 artwork PDF 不存在：{artwork_pdf}")
 
-    pouch_hint = pouch_marker_hint(
+    flat_hint = flat_pouch_hint(
         source,
         illustrator_result.get("layers") if illustrator_result else [],
         product,
@@ -1526,25 +1539,62 @@ def preflight_product_v2(
         source,
         sidecar=structure_sidecar,
         cache_dir=project_dir / "structure_cache",
-        pouch_hint=pouch_hint,
+        flat_hint=flat_hint,
     )
     mixed = None
-    if illustrator_result is not None and not pouch_hint and resolution.code == "structure_semantics_missing":
+    if illustrator_result is not None and resolution.code == "structure_semantics_missing":
         mixed = _resolve_mixed_dieline(source, illustrator_result, project_dir / "structure_cache")
         if mixed is not None:
             resolution, structure_sidecar, artwork_pdf = mixed
+    candidate_export = illustrator_result
+    if mixed is not None and illustrator_result is not None:
+        candidate_export = {**illustrator_result, "proposal_layer_candidates": []}
+    input_candidates = structure_input_candidates(candidate_export, source_sha256, allow_plate_only=True)
+    if resolution.code == FLAT_POUCH_OUTLINE_UNVERIFIED and input_candidates and input_candidates["proposal_layers"]:
+        resolution = replace(resolution, status="review_required")
     resolution_path = project_dir / "structure_resolution.json"
     resolution_payload = resolution.as_dict()
     deboss_plate = _bound_deboss_plate(illustrator_result, resolution_path, source_sha256, artwork_pdf)
     if deboss_plate is not None:
         resolution_payload["deboss_plate"] = deboss_plate
-    if mixed is None:
-        input_candidates = structure_input_candidates(illustrator_result, source_sha256)
-        if input_candidates is not None:
-            resolution_payload["input_candidates"] = input_candidates
+    if input_candidates is not None:
+        resolution_payload["input_candidates"] = input_candidates
     save_json(resolution_path, resolution_payload)
     if attempt is not None:
         attempt.record_resolution(resolution)
+    if resolution.flat_pouch and resolution.structure is not None:
+        artwork_preview = (
+            project_dir / "structure_preview" / "flat_pouch.png" if len(resolution.flat_pouch) == 2 else None
+        )
+        try:
+            face_sizes = render_flat_pouch_faces(
+                artwork_pdf, resolution.flat_pouch, resolution.structure["source"]["page_size"], assets_dir,
+                preview_path=artwork_preview,
+            )
+        except ArtworkMappingError as error:
+            if attempt is not None:
+                attempt.record("flat_pouch_render", "failed", code=error.code)
+            raise PipelineError(str(error), code=error.code, cause="袋片印刷面生成失败") from error
+        if attempt is not None:
+            attempt.record("flat_pouch_render", "completed", faces=len(face_sizes))
+        return {
+            "pipeline_version": PIPELINE_VERSION,
+            "code": code,
+            "slug": slug,
+            "display_name": product["display_name"],
+            "project_dir": str(project_dir),
+            "structure_engine": "v2",
+            "flat_pouch_faces": len(face_sizes),
+            "structure_source_sha256": source_sha256,
+            **({"structure_artwork_preview_path": str(artwork_preview)} if artwork_preview else {}),
+            "face_texture_sizes": face_sizes,
+            "preflight_elapsed_s": round(time.perf_counter() - started, 4),
+            "structure_resolution_path": str(resolution_path),
+            "normalized_print_pdf": str(artwork_pdf),
+            "normalized_structure_sidecar": str(structure_sidecar),
+            "assets": {role: str(assets_dir / f"panel_{role}.png") for role in face_sizes},
+            "outputs": {},
+        }
     if resolution.status != "ready" or resolution.resolved is None:
         artwork_preview = render_pdf_thumbnail(
             artwork_pdf,
@@ -2629,6 +2679,9 @@ def run_blender_relight(job: dict[str, Any], blender_executable: Path) -> dict[s
 
 def all_output_files_exist(job: dict[str, Any], generate_ppt: bool) -> bool:
     outputs = job.get("outputs", {})
+    if job.get("flat_pouch_faces"):
+        assets = job["assets"]
+        return len(assets) == job["flat_pouch_faces"] and all(Path(path).is_file() for path in assets.values())
     keys = ["blend", "glb", "front_right", "back_left"]
     _ = generate_ppt  # PPT 尽力写；缺 pptx 不把整单打红。
     return all(outputs.get(key) and Path(outputs[key]).is_file() for key in keys)
@@ -2672,14 +2725,15 @@ def main() -> int:
 
     workers = max(1, int(args.workers or manifest.get("workers", 2)))
     workers = min(workers, len(products))
-    blender_executable = resolve_from(manifest_dir, manifest.get("blender_executable", "blender"))
-    if not args.preflight_only and not blender_executable.is_file():
-        raise PipelineError(f"找不到Blender：{blender_executable}")
+    blender_path = manifest.get("blender_executable") or os.environ.get("BLENDER_EXECUTABLE") or shutil.which("blender")
+    blender_executable = resolve_from(manifest_dir, blender_path or "blender")
     generate_ppt = bool(manifest.get("generate_ppt", True)) and not args.no_ppt
     illustrator_config = manifest.get("illustrator", {"enabled": True})
     if args.blender_only and args.preflight_only:
         raise PipelineError("不能同时 --blender-only 和 --preflight-only")
     if args.blender_only:
+        if not blender_executable.is_file():
+            raise PipelineError(f"找不到Blender：{blender_executable}")
         emit_stage("blender")
         jobs = load_blender_only_jobs(products, manifest_dir, output_root)
         for job in jobs:
@@ -2739,8 +2793,10 @@ def main() -> int:
         print(json.dumps(report, ensure_ascii=False, separators=(",", ":")))
         return 0
 
-    blender_jobs = [job for job in jobs if not job.get("cache_hit")]
+    blender_jobs = [job for job in jobs if not job.get("cache_hit") and not job.get("flat_pouch_faces")]
     if blender_jobs:
+        if not blender_executable.is_file():
+            raise PipelineError(f"找不到Blender：{blender_executable}")
         emit_stage("blender")
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {
@@ -2753,22 +2809,23 @@ def main() -> int:
         completed_by_code = {job["code"]: job for job in completed}
         jobs = [completed_by_code.get(job["code"], job) for job in jobs]
 
-    for job in jobs:
+    studio_jobs = [job for job in jobs if not job.get("flat_pouch_faces")]
+    for job in studio_jobs:
         try:
             write_sheet_pdf(job)
         except Exception as err:
             print(f"打样单 PDF 跳过：{err}", file=sys.stderr)
             job["sheet_skip"] = str(err)
 
-    if generate_ppt:
+    if generate_ppt and studio_jobs:
         emit_stage("export")
-        for job in jobs:
+        for job in studio_jobs:
             try:
                 write_white_pptx_for_job(job)
             except Exception as err:
                 print(f"PPT 跳过：{err}", file=sys.stderr)
                 job["ppt_skip"] = str(err)
-        ppt_jobs = [job for job in jobs if not (job.get("outputs") or {}).get("pptx")]
+        ppt_jobs = [job for job in studio_jobs if not (job.get("outputs") or {}).get("pptx")]
         runtime = presentation_runtime() if ppt_jobs else None
         if runtime is not None:
             try:

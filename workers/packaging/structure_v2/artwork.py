@@ -8,9 +8,12 @@ from pathlib import Path
 import shutil
 import stat
 import tempfile
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
 
-from PIL import Image
+from PIL import Image, ImageChops, ImageDraw
+
+if TYPE_CHECKING:
+    from .flat_pouch import FlatFace
 
 
 PT_TO_MM = 25.4 / 72.0
@@ -307,6 +310,78 @@ def _bounded_pixels_per_mm(
     )
 
 
+def _artboard_page(document):
+    import pymupdf
+
+    if document.page_count != 1:
+        raise ArtworkMappingError("artwork_page_invalid", f"artwork PDF 必须是单页，实际={document.page_count}")
+    page = document[0]
+    # The structural coordinates use the unrotated Illustrator artboard.
+    # CropBox y coordinates in PyMuPDF are relative to MediaBox.y0.
+    try:
+        page.set_rotation(0)
+        media_box = page.mediabox
+        page.set_cropbox(pymupdf.Rect(media_box.x0, 0.0, media_box.x1, media_box.height))
+    except (RuntimeError, ValueError) as error:
+        raise ArtworkMappingError("artwork_page_invalid", "artwork PDF 页框无效") from error
+    return page
+
+
+def render_flat_pouch_faces(
+    artwork_pdf: Path,
+    faces: tuple[FlatFace, ...],
+    page_size_mm: list[float],
+    destination: Path,
+    *,
+    preview_path: Path | None = None,
+) -> dict[str, list[int]]:
+    import pymupdf
+
+    _require_regular_file(artwork_pdf, code="artwork_source_invalid")
+    destination.mkdir(parents=True, exist_ok=True)
+    staging = _exclusive_staging(destination)
+    sizes: dict[str, list[int]] = {}
+    try:
+        with pymupdf.open(str(artwork_pdf)) as document:
+            page = _artboard_page(document)
+            expected_size = (page.rect.width * PT_TO_MM, page.rect.height * PT_TO_MM)
+            if any(abs(actual - expected) > 0.2 for actual, expected in zip(page_size_mm, expected_size)):
+                raise ArtworkMappingError("artwork_page_invalid", "袋片刀线和印刷 PDF 的画板尺寸不一致")
+            for role, polygon in zip(("front", "back"), faces):
+                xs, ys = zip(*polygon)
+                clip = pymupdf.Rect(min(xs), min(ys), max(xs), max(ys)) / PT_TO_MM
+                if clip.is_empty or not page.rect.contains(clip + (0.1, 0.1, -0.1, -0.1)):
+                    raise ArtworkMappingError("artwork_transform_invalid", "袋片刀线超出印刷画板")
+                scale = 300.0 / 72.0
+                matrix = pymupdf.Matrix(scale, scale)
+                bounds = (clip * matrix).irect
+                if bounds.width * bounds.height > MAX_ARTWORK_RASTER_PIXELS:
+                    raise ArtworkMappingError("structure_limit_exceeded", "袋片印刷面像素超过上限")
+                pixels = page.get_pixmap(matrix=matrix, clip=clip, alpha=True, colorspace=pymupdf.csRGB)
+                points = [(x * scale / PT_TO_MM - pixels.x, y * scale / PT_TO_MM - pixels.y) for x, y in polygon]
+                with Image.frombytes("RGBA", (pixels.width, pixels.height), pixels.samples) as image:
+                    with Image.new("L", image.size) as mask:
+                        ImageDraw.Draw(mask).polygon(points, fill=255)
+                        with image.getchannel("A") as alpha, ImageChops.multiply(alpha, mask) as clipped:
+                            if clipped.getbbox() is None:
+                                raise ArtworkMappingError("artwork_empty", "袋片刀线内没有可见印刷内容")
+                            image.putalpha(clipped)
+                    image.save(staging / f"panel_{role}.png", compress_level=3, dpi=(300, 300))
+                    sizes[role] = [image.width, image.height]
+            if preview_path is not None:
+                preview_path.parent.mkdir(parents=True, exist_ok=True)
+                scale = min(
+                    5_600 / page.rect.width,
+                    math.sqrt(MAX_ARTWORK_RASTER_PIXELS / page.rect.get_area()),
+                )
+                preview = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
+                preview.save(str(preview_path))
+        _promote_face_pngs(staging, destination, list(sizes))
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    return sizes
+
+
 def render_face_assets(
     artwork_pdf: Path | str,
     resolved: Mapping[str, Any],
@@ -385,27 +460,7 @@ def render_face_assets(
         shutil.rmtree(staging, ignore_errors=True)
         raise
     try:
-        if document.page_count != 1:
-            raise ArtworkMappingError("artwork_page_invalid", f"artwork PDF 必须是单页，实际={document.page_count}")
-        page = document[0]
-        # The structure IR is bound to the unrotated Illustrator artboard basis.
-        # PyMuPDF otherwise applies PDF /Rotate during get_pixmap while mediabox
-        # coordinates remain unrotated, silently sampling the wrong source area.
-        try:
-            page.set_rotation(0)
-            media_box = page.mediabox
-            # PyMuPDF exposes CropBox y-coordinates relative to MediaBox.y0.
-            # Passing MediaBox back verbatim fails for legal non-zero origins.
-            page.set_cropbox(
-                pymupdf.Rect(
-                    media_box.x0,
-                    0.0,
-                    media_box.x1,
-                    media_box.height,
-                )
-            )
-        except (RuntimeError, ValueError) as error:
-            raise ArtworkMappingError("artwork_page_invalid", "artwork PDF 页框无效") from error
+        page = _artboard_page(document)
         page_width_mm = float(page.mediabox.width) * PT_TO_MM
         page_height_mm = float(page.mediabox.height) * PT_TO_MM
         if (

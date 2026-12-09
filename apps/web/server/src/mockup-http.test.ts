@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { makeTestTempDir } from "./testTemp.js";
 
@@ -13,7 +13,7 @@ process.env.WB_PORT = "0";
 const { app } = await import("./index.js");
 const { issueSessionForTest } = await import("./auth.js");
 const { DATA_DIR } = await import("./config.js");
-const { publicMockup, saveMockup } = await import("./mockup.js");
+const { publicMockup, readMockupFromDisk, saveMockup } = await import("./mockup.js");
 const {
   ILLUSTRATOR_AGENT_HEARTBEAT,
   ILLUSTRATOR_AGENT_PIPE,
@@ -23,6 +23,94 @@ const {
 } = await import("./illustratorAgent.js");
 
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const flatFront = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEUlEQVR4nGMwdgn9D8IMMAYAO7QHLXLeR4wAAAAASUVORK5CYII=", "base64");
+const flatBack = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEUlEQVR4nGMITSv/D8IMMAYAStgIxR2AMBwAAAAASUVORK5CYII=", "base64");
+
+const platePaths = [{
+  closed: false,
+  points: [[10, 20, 10, 20, 10, 20], [40, 60, 40, 60, 40, 60]],
+}];
+
+function processCandidates(sourceHash: string, pageSize: [number, number]) {
+  const plates = ["击凹版", "印刷层", "未知内部层", "哑油残片"].map(name => ({
+    id: `preview-plate-${createHash("sha256").update(`${sourceHash}\0${name}`).digest("hex").slice(0, 16)}`,
+    name,
+  }));
+  return {
+    schema: "packaging-structure-input-candidates/2",
+    source_sha256: sourceHash,
+    proposal_layers: [],
+    truncated: false,
+    preview_plates: plates,
+    preview: {
+      schema: "illustrator-layer-preview/1",
+      page_size_points: pageSize.map(mm => mm * 72 / 25.4),
+      layers: plates.map(plate => ({
+        candidate_id: plate.id, paths: platePaths, truncated: plate.name === "哑油残片",
+      })),
+    },
+  };
+}
+
+function flatPouchOutline(centerX: number) {
+  const points = Array.from({ length: 160 }, (_, i) => {
+    const angle = i * Math.PI / 80;
+    return [centerX + 40 * Math.cos(angle), 75 + 60 * Math.sin(angle)];
+  });
+  return [...points, points[0]];
+}
+
+function flatPouchPreflight(manifest: string, faces: unknown, back?: Buffer, preview = flatFront) {
+  const root = dirname(manifest);
+  const code = basename(root).slice(0, 8);
+  const project = join(root, code);
+  const assets = join(project, "assets");
+  const prepared = join(root, "prepared_manifest.json");
+  const resolution = join(project, "structure_resolution.json");
+  const artwork = join(project, "artwork.pdf");
+  const previewPath = join(project, "artwork.png");
+  const original = readFileSync(manifest);
+  const { products } = JSON.parse(original.toString("utf8")) as { products: [{ source_ai: string }] };
+  const sourceHash = createHash("sha256").update(readFileSync(products[0].source_ai)).digest("hex");
+  mkdirSync(assets, { recursive: true });
+  writeFileSync(join(assets, "panel_front.png"), flatFront);
+  if (back) writeFileSync(join(assets, "panel_back.png"), back);
+  writeFileSync(prepared, original);
+  writeFileSync(artwork, "%PDF-1.4\n");
+  if (faces === 2) writeFileSync(previewPath, preview);
+  writeFileSync(resolution, JSON.stringify({
+    status: "ready",
+    structure: { source: { page_size: [200, 200], sha256: sourceHash } },
+    flat_pouch: faces === 1 ? [flatPouchOutline(50)] : [flatPouchOutline(50), flatPouchOutline(150)],
+    input_candidates: processCandidates(sourceHash, [200, 200]),
+  }));
+  return {
+    code: 0, timedOut: false, stderr: "",
+    stdout: JSON.stringify({
+      mode: "preflight",
+      success: true,
+      prepared_manifest: prepared,
+      products: [{
+        code,
+        flat_pouch_faces: faces,
+        structure_resolution_path: resolution,
+        structure_source_sha256: sourceHash,
+        normalized_print_pdf: artwork,
+        ...(faces === 2 ? { structure_artwork_preview_path: previewPath } : {}),
+      }],
+    }),
+  };
+}
+
+async function waitMockup(id: string, waitingForInput = false) {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const job = readMockupFromDisk(id);
+    if (job?.status === "done" || job?.status === "failed"
+      || (waitingForInput && job?.status === "review_required")) return job;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  throw new Error("打样未结束");
+}
 
 async function stageAi(token: string, name = "art.ai"): Promise<string> {
   const fd = new FormData();
@@ -38,11 +126,11 @@ async function stageAi(token: string, name = "art.ai"): Promise<string> {
   return body.receipt;
 }
 
-function startMockup(token: string, receipt: string) {
+function startMockup(token: string, receipt: string, title = "打样") {
   return app.request("/api/mockups/start", {
     method: "POST",
     headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-    body: JSON.stringify({ receipt, title: "打样" }),
+    body: JSON.stringify({ receipt, title }),
   });
 }
 
@@ -108,7 +196,7 @@ function seedStructurePreviewJob(id: string, owner: string) {
   });
 }
 
-function seedStructureInputJob(id: string, owner: string) {
+function seedStructureInputJob(id: string, owner: string, names = ["结构线", "折线"]) {
   const dir = join(DATA_DIR, "mockups", id);
   mkdirSync(dir, { recursive: true });
   const source = join(dir, "source.ai");
@@ -116,7 +204,6 @@ function seedStructureInputJob(id: string, owner: string) {
   const manifest = join(dir, "manifest.json");
   const artworkPreview = join(dir, "structure_preview.png");
   const sourceHash = "7".repeat(64);
-  const names = ["结构线", "折线"];
   const candidateIds = names.map((name) => `proposal-layer-${createHash("sha256")
     .update(`${sourceHash}\0${name}`)
     .digest("hex")
@@ -569,6 +656,36 @@ describe("mockup structure input http", () => {
     assert.equal(Object.hasOwn(row, "structure_input"), false);
   });
 
+  it("lets administrators preview a process plate even when there are no structural layers", async () => {
+    const id = "abababababa2";
+    const { dir } = seedStructureInputJob(id, "ou_plate_only_owner", []);
+    const path = join(dir, "structure_resolution.json");
+    const resolution = JSON.parse(readFileSync(path, "utf8"));
+    const name = "哑油";
+    const plateId = `preview-plate-${createHash("sha256").update(`${"7".repeat(64)}\0${name}`).digest("hex").slice(0, 16)}`;
+    const plate = { id: plateId, name };
+    resolution.input_candidates.preview_plates = [plate];
+    resolution.input_candidates.preview = {
+      schema: "illustrator-layer-preview/1", page_size_points: [160, 90],
+      layers: [{ candidate_id: plateId, paths: platePaths, truncated: false }],
+    };
+    writeFileSync(path, JSON.stringify(resolution));
+
+    const admin = issueSessionForTest("管理员", "admin", "ou_plate_only_admin");
+    const headers = { authorization: `Bearer ${admin.token}`, "content-type": "application/json" };
+    const detail = await app.request(`/api/mockups/${id}`, { headers });
+    assert.equal(detail.status, 200);
+    const { structure_input: input } = await detail.json();
+    assert.deepEqual(input.proposal_layers, []);
+    assert.deepEqual(input.preview_plates, [plate]);
+    assert.deepEqual(input.preview.layers[0].paths, platePaths);
+    assert.equal(input.image_url, `/api/mockups/${id}/structure-input-preview`);
+    const submit = await app.request(`/api/mockups/${id}/structure/input`, {
+      method: "POST", headers, body: JSON.stringify({ candidate_ids: [plateId] }),
+    });
+    assert.equal(submit.status, 400);
+  });
+
   it("bounds the small selection body before parsing JSON", async () => {
     const admin = issueSessionForTest("管理员", "admin", "ou_structure_input_limit");
     const oversized = JSON.stringify({
@@ -611,7 +728,8 @@ describe("mockup structure input http", () => {
     const { setJobsTestHooks, resetJobsTestHooks } = await import("./jobs.js");
     const id = "feed1000feed";
     const ownerId = "ou_structure_input_owner";
-    const { candidateId, dir } = seedStructureInputJob(id, ownerId);
+    const readonlyLayers = ["专色印刷", "激凹", "击凹", "击凸", "哑油", "垫白", "丝印", "注塑", "漏银", "烫雅银"];
+    const { candidateId, candidateIds, dir } = seedStructureInputJob(id, ownerId, ["结构线", ...readonlyLayers]);
     const denied = await app.request(`/api/mockups/${id}/structure/input`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -628,6 +746,20 @@ describe("mockup structure input http", () => {
     assert.equal(reviewerDenied.status, 403);
 
     const admin = issueSessionForTest("管理员", "admin", "ou_structure_input_admin");
+    const detail = await app.request(`/api/mockups/${id}`, {
+      headers: { authorization: `Bearer ${admin.token}` },
+    });
+    assert.deepEqual((await detail.json()).structure_input.proposal_layers.map(({ name }: { name: string }) => name), ["结构线", ...readonlyLayers]);
+    for (const readOnlyId of candidateIds.slice(1)) {
+      const rejected = await app.request(`/api/mockups/${id}/structure/input`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${admin.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ candidate_ids: [candidateId, readOnlyId] }),
+      });
+      assert.equal(rejected.status, 400);
+      assert.equal((await rejected.json()).code, "packaging_structure_selection_invalid");
+    }
+    assert.equal(readMockupFromDisk(id)?.job_status, "waiting_input");
     const forged = await app.request(`/api/mockups/${id}/structure/input`, {
       method: "POST",
       headers: { authorization: `Bearer ${admin.token}`, "content-type": "application/json" },
@@ -964,11 +1096,17 @@ describe("mockup structure confirmation http", () => {
     const source = join(dir, "source.ai");
     const resolution = join(dir, "structure_resolution.json");
     const artwork = join(dir, "artwork.pdf");
+    const preview = join(dir, "structure_preview.png");
     const manifest = join(dir, "manifest.json");
-    const sourceHash = "a".repeat(64);
-    writeFileSync(source, "%PDF-1.4\n");
-    writeFileSync(resolution, JSON.stringify(uniqueNetResolution(sourceHash)));
+    const sourceBytes = "%PDF-1.4\n";
+    const sourceHash = createHash("sha256").update(sourceBytes).digest("hex");
+    const currentResolution = uniqueNetResolution(sourceHash);
+    currentResolution.structure.source.page_size = [210, 210];
+    const withPlates = { ...currentResolution, input_candidates: processCandidates(sourceHash, [210, 210]) };
+    writeFileSync(source, sourceBytes);
+    writeFileSync(resolution, JSON.stringify(withPlates));
     writeFileSync(artwork, "%PDF-1.4\n");
+    writeFileSync(preview, flatFront);
     writeFileSync(manifest, JSON.stringify({ products: [{}] }));
     saveMockup({
       id,
@@ -984,6 +1122,7 @@ describe("mockup structure confirmation http", () => {
       manifest_path: manifest,
       structure_resolution_path: resolution,
       structure_artwork_path: artwork,
+      structure_artwork_preview_path: preview,
       structure_source_sha256: sourceHash,
     });
     let structureCalls = 0;
@@ -1011,6 +1150,21 @@ describe("mockup structure confirmation http", () => {
     });
     try {
       const reviewer = issueSessionForTest("审稿", "reviewer", ownerId);
+      const readAsReviewer = async () => (await app.request(`/api/mockups/${id}`, {
+        headers: { authorization: `Bearer ${reviewer.token}` },
+      })).json();
+      const detail = await readAsReviewer();
+      assert.equal(detail.structure_input, undefined);
+      assert.deepEqual(detail.front_artwork_layers?.process_plates, [{ name: "击凹版", paths: platePaths }]);
+      writeFileSync(resolution, JSON.stringify({ ...currentResolution, input_candidates: processCandidates(sourceHash, [210, 297]) }));
+      assert.equal((await readAsReviewer()).front_artwork_layers, undefined);
+      writeFileSync(resolution, JSON.stringify(withPlates));
+      const flatOnCarton = await app.request(`/api/mockups/${id}/structure`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${reviewer.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ flat_face: "front" }),
+      });
+      assert.equal(flatOnCarton.status, 409);
       const denied = await app.request(`/api/mockups/${id}/structure`, {
         method: "POST",
         headers: { authorization: `Bearer ${reviewer.token}`, "content-type": "application/json" },
@@ -1171,22 +1325,246 @@ describe("mockup post", { concurrency: false }, () => {
     }
   });
 
-  it("returns 412 without enqueueing when Blender is missing", async () => {
-    const prevBin = process.env.BLENDER_EXECUTABLE;
-    const prevPath = process.env.PATH;
+  it("finishes one face automatically and confirms two-face flat pouches without Blender", async () => {
+    const { notificationSnapshot, queueSnapshot, setJobsTestHooks, resetJobsTestHooks, setJobsLiveForTest } = await import("./jobs.js");
+    const env = {
+      BLENDER_EXECUTABLE: process.env.BLENDER_EXECUTABLE,
+      ILLUSTRATOR_EXECUTABLE: process.env.ILLUSTRATOR_EXECUTABLE,
+      PATH: process.env.PATH,
+    };
     delete process.env.BLENDER_EXECUTABLE;
     process.env.PATH = "/tmp/beian-no-blender-bin";
+    process.env.ILLUSTRATOR_EXECUTABLE = process.execPath;
+    let faceCount = 1;
+    let preflightCalls = 0;
+    let renderCalls = 0;
+    const notified: string[] = [];
+    setJobsTestHooks({
+      runStructure: async manifest => {
+        preflightCalls++;
+        return flatPouchPreflight(manifest, faceCount, faceCount === 2 ? flatBack : undefined);
+      },
+      runPack: async () => {
+        renderCalls++;
+        return { code: 1, timedOut: false, stdout: "", stderr: "unexpected Blender" };
+      },
+      notify: async ({ tid, ok }) => {
+        if (ok) notified.push(tid);
+        return { ok: true };
+      },
+    });
+    setJobsLiveForTest("blender", "other-job");
     try {
-      const sess = issueSessionForTest("籽烨", "reviewer", "ou_mockup_post_412");
-      const receipt = await stageAi(sess.token);
-      const res = await startMockup(sess.token, receipt);
-      assert.equal(res.status, 412);
-      const body = (await res.json()) as { detail?: string };
-      assert.match(String(body.detail || ""), /Blender/);
+      const sess = issueSessionForTest("籽烨", "reviewer", "ou_flat_pouch_owner");
+      const headers = { authorization: `Bearer ${sess.token}`, "content-type": "application/json" };
+      const title = `${"A".repeat(45)}面膜单片`;
+      const sourceFilename = "26H11A-单片面膜.ai";
+      for (faceCount of [1, 2]) {
+        const start = await startMockup(sess.token, await stageAi(sess.token, sourceFilename), title);
+        assert.equal(start.status, 200);
+        const { id } = await start.json() as { id: string };
+        let job = await waitMockup(id, true);
+        const request = (suffix = "", body?: object) => app.request(`/api/mockups/${id}${suffix}`, {
+          headers,
+          ...(body ? { method: "POST", body: JSON.stringify(body) } : {}),
+        });
+        if (faceCount === 2) {
+          assert.equal(job.status, "review_required");
+          assert.equal(job.job_status, "waiting_input");
+          assert.equal(job.structure_status, "review_required");
+          assert.equal(job.structure_code, "structure_face_mapping_incomplete");
+          assert.equal(job.job_finished_at, undefined);
+          assert.equal(notified.includes(id), false);
+          assert.equal(queueSnapshot().illustrator.running, 0);
+          assert.equal(queueSnapshot().blender.queued, 0);
+          const pending = await (await request()).json();
+          assert.equal(pending.structure_input, undefined);
+          assert.equal(pending.structure_preview, undefined);
+          assert.equal(pending.flat_pouch_front_face, undefined);
+          assert.deepEqual(pending.flat_pouch_preview, {
+            image_url: `/api/mockups/${id}/structure-preview`,
+            page_size_mm: [200, 200],
+            faces: [
+              { id: "front", points_mm: flatPouchOutline(50) },
+              { id: "back", points_mm: flatPouchOutline(150) },
+            ],
+          });
+          assert.deepEqual(pending.front_artwork_layers, {
+            page_size_points: [200, 200].map(mm => mm * 72 / 25.4),
+            process_plates: [{ name: "击凹版", paths: platePaths }],
+          });
+          assert.doesNotMatch(JSON.stringify(pending), /preview-plate-|structure_resolution_path|structure_source_sha256|source_path/);
+          assert.deepEqual(Buffer.from(await (await request("/structure-preview")).arrayBuffer()), flatFront);
+          assert.equal((await request("/structure-input-preview")).status, 404);
+          const noSession = await app.request(`/api/mockups/${id}/structure`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ flat_face: "back" }),
+          });
+          assert.equal(noSession.status, 401);
+          const anchor = { proposal_id: "box-net-0001", front_face_id: "proposal-face-0001" };
+          assert.equal((await request("/structure", { flat_face: "left" })).status, 400);
+          assert.equal((await request("/structure", { flat_face: "back", anchor })).status, 400);
+          assert.equal((await request("/structure", { anchor })).status, 409);
+
+          assert.ok(job.structure_artwork_preview_path && job.source_path && job.structure_resolution_path);
+          const resolution = JSON.parse(readFileSync(job.structure_resolution_path, "utf8"));
+          const damaged = structuredClone(resolution);
+          damaged.flat_pouch[1].pop();
+          const changedSource = Buffer.concat([readFileSync(job.source_path), Buffer.from("changed")]);
+          for (const [path, invalid] of [
+            [job.structure_artwork_preview_path, PNG_MAGIC],
+            [job.source_path, changedSource],
+            [job.structure_resolution_path, Buffer.from(JSON.stringify(damaged))],
+          ] as const) {
+            const original = readFileSync(path);
+            writeFileSync(path, invalid);
+            assert.equal((await (await request()).json()).flat_pouch_preview, undefined);
+            assert.equal((await request("/structure-preview")).status, 404);
+            assert.equal((await request("/structure", { flat_face: "back" })).status, 409);
+            assert.equal(readMockupFromDisk(id)?.job_status, "waiting_input");
+            writeFileSync(path, original);
+          }
+          const confirmed = await request("/structure", { flat_face: "back" });
+          assert.equal(confirmed.status, 200);
+          const completed = await confirmed.json();
+          assert.equal(completed.flat_pouch_front_face, "back");
+          assert.equal(completed.flat_pouch_preview, undefined);
+          assert.equal((await request("/structure-preview")).status, 404);
+          const repeat = await request("/structure", { flat_face: "back" });
+          assert.equal(repeat.status, 200);
+          assert.equal((await repeat.json()).job_finished_at, completed.job_finished_at);
+          assert.equal((await request("/structure", { flat_face: "front" })).status, 409);
+          job = await waitMockup(id);
+        } else {
+          assert.equal((await request("/structure", { flat_face: "front" })).status, 409);
+        }
+        assert.equal(job.status, "done");
+        assert.equal(job.job_status, "succeeded");
+        assert.equal(job.structure_status, "ready");
+        assert.equal(job.flat_pouch_faces, faceCount);
+        assert.ok(job.job_finished_at);
+        assert.equal(job.job_stage, undefined);
+        assert.equal(queueSnapshot().illustrator.running, 0);
+        assert.equal(notified.filter(tid => tid === id).length, 1);
+        const root = join(DATA_DIR, "mockups", id);
+        const manifest = JSON.parse(readFileSync(join(root, "manifest.json"), "utf8"));
+        assert.equal(Object.hasOwn(manifest, "blender_executable"), false);
+        assert.equal(manifest.products[0].title, title);
+        assert.equal(manifest.products[0].display_name, title.slice(0, 40));
+        assert.equal(manifest.products[0].source_filename, sourceFilename);
+        assert.match(basename(manifest.products[0].source_ai), /^26H11A-_+\.ai$/);
+        const expected = faceCount === 1 ? ["read_front"] : ["read_front", "read_back"];
+        assert.deepEqual(job.files.map(file => file.key), expected);
+
+        const assets = join(root, "assets");
+        for (const face of ["left", "right", "top", "bottom", ...(faceCount === 1 ? ["back"] : [])]) {
+          writeFileSync(join(assets, `panel_${face}.png`), flatBack);
+        }
+        const oldWhite = join(root, "box_front_right_white.png");
+        writeFileSync(oldWhite, flatBack);
+        saveMockup({ ...job, files: [...job.files, { key: "white_a", name: basename(oldWhite), path: oldWhite }] });
+        const detail = await (await request()).json();
+        const list = await (await app.request("/api/mockups", { headers })).json() as Array<typeof detail>;
+        const summary = list.find(row => row.id === id);
+        for (const view of [detail, summary]) {
+          assert.equal(view?.flat_pouch_faces, faceCount);
+          assert.deepEqual(view?.files.map((file: { key: string }) => file.key), expected);
+        }
+        assert.equal(detail.print_faces_zip.status, "unavailable");
+        assert.equal(detail.flat_pouch_front_face, faceCount === 2 ? "back" : undefined);
+        assert.equal(detail.unfolded_print.status, "unavailable");
+        assert.equal(detail.can_repair_print_faces, false);
+        assert.equal(detail.can_relight_studio, false);
+        assert.equal(detail.render_generation_capabilities.history.allowed, false);
+        for (const key of expected) {
+          const response = await request(`/files/${key}`);
+          assert.equal(response.status, 200);
+          assert.deepEqual(Buffer.from(await response.arrayBuffer()), key === "read_front" ? flatFront : flatBack);
+        }
+        for (const key of ["read_left", "white_a", "print_faces_zip", "unfolded_print", ...(faceCount === 1 ? ["read_back"] : [])]) {
+          assert.equal((await request(`/files/${key}`)).status, 404);
+        }
+        for (const route of ["print-faces", "unfolded-print", "relight", "studio-downloads"]) {
+          assert.equal((await request(`/${route}`, {})).status, 409);
+        }
+        assert.equal((await request("/render-generations")).status, 409);
+        assert.equal((await request("/render-generations", {
+          mode: "legacy_relight",
+          client_request_id: "mockup-http-flat",
+          source_generation_id: "g0-legacy-original",
+          expected_current_generation_id: "g0-legacy-original",
+        })).status, 409);
+        assert.equal((await request("/render-generations/g0-legacy-original/activate", {
+          expected_current_generation_id: "g0-legacy-original",
+        })).status, 409);
+        assert.equal((await request("/files/read_front?generation_id=g0-legacy-original")).status, 409);
+        assert.equal(readMockupFromDisk(id)?.print_faces_request, undefined);
+        assert.equal(readMockupFromDisk(id)?.unfolded_print_request, undefined);
+      }
+      assert.equal(preflightCalls, 2);
+      assert.equal(renderCalls, 0);
+      assert.equal(queueSnapshot().blender.queued, 0);
+      assert.equal(notificationSnapshot().active, 0);
     } finally {
-      process.env.PATH = prevPath;
-      if (prevBin !== undefined) process.env.BLENDER_EXECUTABLE = prevBin;
-      else delete process.env.BLENDER_EXECUTABLE;
+      resetJobsTestHooks();
+      for (const [name, value] of Object.entries(env)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  });
+
+  it("fails incomplete, corrupt or invalid flat preflight output and retries it as preflight", async () => {
+    const { setJobsTestHooks, resetJobsTestHooks } = await import("./jobs.js");
+    const prevAi = process.env.ILLUSTRATOR_EXECUTABLE;
+    process.env.ILLUSTRATOR_EXECUTABLE = process.execPath;
+    const broken = Buffer.from(flatBack);
+    broken[broken.length - 5] ^= 1;
+    let faces: unknown = 2;
+    let back: Buffer | undefined;
+    let preview = flatFront;
+    let renderCalls = 0;
+    setJobsTestHooks({
+      runStructure: async manifest => flatPouchPreflight(manifest, faces, back, preview),
+      runPack: async () => {
+        renderCalls++;
+        return { code: 1, timedOut: false, stdout: "", stderr: "unexpected Blender" };
+      },
+    });
+    try {
+      const sess = issueSessionForTest("籽烨", "reviewer", "ou_flat_pouch_failed");
+      for (const failure of ["missing", "corrupt", "invalid count", "preview corrupt"]) {
+        faces = failure === "invalid count" ? "2" : 2;
+        back = failure === "missing" ? undefined : failure === "corrupt" ? broken : flatBack;
+        preview = failure === "preview corrupt" ? broken : flatFront;
+        const response = await startMockup(sess.token, await stageAi(sess.token));
+        assert.equal(response.status, 200);
+        const { id } = await response.json() as { id: string };
+        const job = await waitMockup(id);
+        assert.equal(job.status, "failed");
+        assert.equal(job.flat_pouch_faces, undefined);
+        assert.match(job.job_error || "", failure === "invalid count" ? /无效的袋片面数/ : /片装平面图缺失或损坏/);
+        assert.equal(job.structure_status, "analyzing");
+        assert.deepEqual(publicMockup(job).files, []);
+
+        faces = 2;
+        back = flatBack;
+        preview = flatFront;
+        const retry = await app.request(`/api/mockups/${id}/retry`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${sess.token}` },
+        });
+        assert.equal(retry.status, 200);
+        const retried = await waitMockup(id, true);
+        assert.equal(retried.status, "review_required");
+        assert.equal(retried.flat_pouch_faces, 2);
+      }
+      assert.equal(renderCalls, 0);
+    } finally {
+      resetJobsTestHooks();
+      if (prevAi === undefined) delete process.env.ILLUSTRATOR_EXECUTABLE;
+      else process.env.ILLUSTRATOR_EXECUTABLE = prevAi;
     }
   });
 
