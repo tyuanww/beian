@@ -6,6 +6,7 @@ import {
   markedSlices,
   spanOmitReason,
   spotColumns,
+  spotExcerpt,
   spotHeaderText,
   spotTitleParts,
   spotLocus,
@@ -148,15 +149,71 @@ describe("spotPendingEmptyLine", () => {
 });
 
 describe("spotLocus", () => {
+  it("shows confirmed whitespace differences that have no sentence span", () => {
+    const prefix = "角鲨烷其他微量成分".repeat(4);
+    const additional = hit({
+      status: "多空格",
+      manuscript: `${prefix} 末尾`,
+      excel_standard: `${prefix}末尾`,
+      excel_row_count: 1,
+    });
+    const missing = hit({
+      ...additional,
+      status: "缺空格",
+      manuscript: additional.excel_standard,
+      excel_standard: additional.manuscript,
+    });
+    assert.equal(spotLocus(additional)?.detail, "多了空格");
+    assert.equal(spotLocus(missing)?.detail, "少了空格");
+    assert.equal(spotLocus({ ...additional, status: "待人工确认" }), null);
+  });
+
+  it("quotes duplicate wrong-character fragments without choosing either occurrence", () => {
+    const field = hit({
+      status: "错字",
+      manuscript: `${"配方说明".repeat(9)}白白`,
+      excel_standard: `${"配方说明".repeat(9)}百百`,
+      excel_row_count: 1,
+      pdf: "白",
+      excel_value: "百",
+      pdf_span_omit: "duplicate",
+      excel_span_omit: "duplicate",
+    });
+    const locus = spotLocus(field);
+    assert.equal(locus?.detail, "稿上读到「白」，确认单片段「百」");
+    assert.equal(locus?.manuscript, null);
+    assert.equal(locus?.standard, null);
+  });
+
+  it("caps both quoted fragments by Unicode code point if one span is missing", () => {
+    const got = "白".repeat(27) + "甲𠀀未";
+    const expected = "百".repeat(28) + "𠀁完";
+    const field = hit({
+      status: "错字",
+      manuscript: `开头${got}结尾`,
+      excel_standard: `开头${expected}结尾`,
+      excel_row_count: 1,
+      pdf_span: [2, 32],
+      pdf: got,
+      excel_value: expected,
+    });
+    const longer = hit({ ...field, pdf: got + "尾", excel_value: expected + "尾" });
+    assert.equal(spotLocus(longer)?.detail, `稿上读到「${"白".repeat(27)}甲𠀀…」，确认单片段「${"百".repeat(28)}𠀁…」`);
+    assert.equal(spotLocus({ ...field, excel_span: [2, 32] }), null);
+  });
+
   it("points at the missing character between the two readings", () => {
-    const locus = spotLocus(hit({
+    const field = hit({
       status: "漏字",
       manuscript: "角鲨烷其他微量",
       excel_standard: "角鲨烷、其他微量",
       excel_row_count: 1,
       excel_span: [3, 4],
       excel_value: "、",
-    }));
+      pdf_span_omit: "unmatched",
+    });
+    const columns = spotColumns(field);
+    const locus = spotLocus(field, columns);
     assert.equal(locus?.kind, "miss");
     assert.equal(locus?.title, REVIEW_COPY.missHere);
     assert.equal(locus?.detail, "少了「、」");
@@ -165,17 +222,21 @@ describe("spotLocus", () => {
     assert.equal(locus?.manuscript?.gap, true);
     assert.equal(locus?.manuscript?.before, "角鲨烷");
     assert.equal(locus?.manuscript?.after, "其他微量");
+    assert.equal(spanOmitReason(columns.left, { clip: locus?.manuscript, expectsGap: true }), null);
   });
 
   it("points at the extra characters on the manuscript", () => {
-    const locus = spotLocus(hit({
+    const field = hit({
       status: "多字",
       manuscript: "角鲨烷、其他微量",
       excel_standard: "角鲨烷其他微量",
       excel_row_count: 1,
       pdf_span: [3, 4],
       pdf: "、",
-    }));
+      excel_span_omit: "unmatched",
+    });
+    const columns = spotColumns(field);
+    const locus = spotLocus(field, columns);
     assert.equal(locus?.kind, "extra");
     assert.equal(locus?.detail, "多了「、」");
     assert.equal(locus?.manuscript?.mark, "、");
@@ -183,6 +244,7 @@ describe("spotLocus", () => {
     assert.equal(locus?.standard?.gap, true);
     assert.equal(locus?.standard?.before, "角鲨烷");
     assert.equal(locus?.standard?.after, "其他微量");
+    assert.equal(spanOmitReason(columns.right, { clip: locus?.standard, expectsGap: true }), null);
   });
 
   it("shrinks a long span to the first absent run", () => {
@@ -214,6 +276,21 @@ describe("spotLocus", () => {
     assert.equal(locus?.standard?.mark, "、");
     assert.equal(locus?.standard?.before.endsWith("同词"), true);
     assert.equal(locus?.manuscript, null);
+  });
+
+  it("两侧锚点指向不同位置时不标缺口", () => {
+    const field = hit({
+      status: "漏字",
+      manuscript: "左侧甲乙丙中间还有字右侧丁戊己",
+      excel_standard: "左侧甲乙丙、右侧丁戊己",
+      excel_row_count: 1,
+      excel_span: [5, 6],
+    });
+    const columns = spotColumns(field);
+    const locus = spotLocus(field, columns);
+    assert.equal(locus?.standard?.mark, "、");
+    assert.equal(locus?.manuscript, null);
+    assert.equal(spanOmitReason(columns.left, { clip: spotExcerpt(columns.left), expectsGap: true }), REVIEW_COPY.spanUnmatched);
   });
 
   it("stays quiet for other statuses", () => {

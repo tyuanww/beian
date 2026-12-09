@@ -90,14 +90,6 @@ export function spotColumns(hit: FieldHit): { left: SpotColumn; right: SpotColum
   return { left, right };
 }
 
-/** 整句在显示、又没有 span 时才解释没标出。空稿不刷这句。 */
-export function spanOmitReason(column: Pick<SpotColumn, "sentence" | "span" | "omit">): string | null {
-  if (!column.sentence || column.span) return null;
-  if (column.omit === "duplicate") return REVIEW_COPY.spanDuplicate;
-  if (column.omit === "unmatched") return REVIEW_COPY.spanUnmatched;
-  return null;
-}
-
 export function spotHeaderText(status: string, item: string | undefined, pool: string, position: string): string {
   const name = (item || "").trim();
   const tail = `${pool} ${position}`;
@@ -135,7 +127,7 @@ export function spotPendingEmptyLine(pending: number, decision: string | null | 
 
 type MarkSlice = { text: string; mark: boolean };
 
-const LOCUS_RADIUS = 16;
+const EXCERPT_LIMIT = 30;
 
 function pointsOf(text: string): string[] {
   return Array.from(text);
@@ -199,6 +191,13 @@ function findHead(haystack: string, context: string): number | null {
   return null;
 }
 
+function gapPosition(text: string, left: string, right: string): number | null {
+  const afterLeft = findTail(text, left);
+  const beforeRight = findHead(text, right);
+  if (afterLeft != null && beforeRight != null && afterLeft !== beforeRight) return null;
+  return afterLeft ?? beforeRight;
+}
+
 /** 短跨度原样用。长跨度对齐到另一侧，只留下第一处对不上的那几个字。 */
 function focusSpan(source: string, span: SpotSpan, other: string): SpotSpan {
   const chars = pointsOf(source);
@@ -227,9 +226,11 @@ function focusSpan(source: string, span: SpotSpan, other: string): SpotSpan {
 function clipAround(text: string, start: number, end: number): { before: string; mark: string; after: string } {
   const chars = pointsOf(text);
   const from = Math.max(0, Math.min(start, chars.length));
-  const to = Math.max(from, Math.min(end, chars.length));
-  const b0 = Math.max(0, from - LOCUS_RADIUS);
-  const a1 = Math.min(chars.length, to + LOCUS_RADIUS);
+  const budget = chars.length > EXCERPT_LIMIT ? EXCERPT_LIMIT - 2 : EXCERPT_LIMIT;
+  const to = Math.max(from, Math.min(end, chars.length, from + budget));
+  const beforeLength = Math.floor((budget - (to - from)) / 2);
+  const b0 = Math.max(0, Math.min(from - beforeLength, chars.length - budget));
+  const a1 = Math.min(chars.length, b0 + budget);
   return {
     before: (b0 > 0 ? "…" : "") + chars.slice(b0, from).join(""),
     mark: chars.slice(from, to).join(""),
@@ -237,11 +238,13 @@ function clipAround(text: string, start: number, end: number): { before: string;
   };
 }
 
-function quoteOf(text: string): string {
+function excerptText(text: string): string {
   const chars = pointsOf(text);
-  const shown = chars.slice(0, 40).join("");
-  if (shown !== "" && /^\s+$/u.test(shown)) return "空格";
-  return chars.length > 40 ? `${shown}…` : shown;
+  return chars.length > EXCERPT_LIMIT ? chars.slice(0, EXCERPT_LIMIT - 1).join("") + "…" : text;
+}
+
+function quoteOf(text: string): string {
+  return /^\s+$/u.test(text) ? "空格" : excerptText(text);
 }
 
 export type LocusClip = {
@@ -252,7 +255,7 @@ export type LocusClip = {
 };
 
 export type SpotLocus = {
-  kind: "miss" | "extra";
+  kind: "miss" | "extra" | "hint";
   title: string;
   detail: string;
   manuscript: LocusClip | null;
@@ -266,30 +269,52 @@ function gapClip(text: string, caret: number | null): LocusClip | null {
 }
 
 function markClip(text: string, span: SpotSpan | null): LocusClip | null {
-  if (!text || !span) return null;
+  if (!text || !span || span[1] > pointsOf(text).length) return null;
   const clip = clipAround(text, span[0], span[1]);
   if (!clip.mark) return null;
   return { ...clip, gap: false };
 }
 
-function bareMark(text: string): LocusClip {
-  const chars = pointsOf(text);
-  return {
-    before: "",
-    mark: chars.slice(0, 40).join(""),
-    after: chars.length > 40 ? "…" : "",
-    gap: false,
-  };
+export function spotExcerpt(column: SpotColumn): LocusClip {
+  return markClip(column.sentence, column.span)
+    ?? { before: excerptText(column.body), mark: "", after: "", gap: false };
 }
 
-/** 漏字、多字在两列全文上面点出少在哪、多在哪。其它状态不造这个板块。 */
-export function spotLocus(hit: FieldHit): SpotLocus | null {
-  if (hit.status !== "漏字" && hit.status !== "多字") return null;
-  const columns = spotColumns(hit);
+export function hasLongSpotEvidence(column: SpotColumn): boolean {
+  return pointsOf(column.body).length > EXCERPT_LIMIT;
+}
+
+/** 确认卡实际画出了标记或缺口后，省掉没标出的说明。 */
+export function spanOmitReason(
+  column: Pick<SpotColumn, "sentence" | "span" | "omit">,
+  { clip = markClip(column.sentence, column.span), expectsGap = false }: { clip?: LocusClip | null; expectsGap?: boolean } = {},
+): string | null {
+  if (!column.sentence || clip?.gap || clip?.mark) return null;
+  if (column.omit === "duplicate") return REVIEW_COPY.spanDuplicate;
+  if (column.omit === "unmatched" || expectsGap) return REVIEW_COPY.spanUnmatched;
+  return null;
+}
+
+function hintDetail(hit: FieldHit, { left, right }: ReturnType<typeof spotColumns>): string | null {
+  if (hit.status === "多空格") return REVIEW_COPY.extraSpace;
+  if (hit.status === "缺空格") return REVIEW_COPY.missingSpace;
+  if (hit.status !== "错字") return null;
+  if (markClip(left.sentence, left.span) && markClip(right.sentence, right.span)) return null;
+  const got = hit.pdf ?? "";
+  const expected = hit.excel_value || fragment(hit);
+  return got && expected ? REVIEW_COPY.wrongText(quoteOf(got), quoteOf(expected)) : null;
+}
+
+/** 漏字、多字给出两侧的定位。无法确定位置时只提示差异内容。 */
+export function spotLocus(hit: FieldHit, columns = spotColumns(hit)): SpotLocus | null {
+  if (hit.status !== "漏字" && hit.status !== "多字") {
+    const detail = hintDetail(hit, columns);
+    return detail ? { kind: "hint", title: REVIEW_COPY.diffFragment, detail, manuscript: null, standard: null } : null;
+  }
   const manuscript = columns.left.sentence || columns.left.body || "";
   const standard = columns.right.sentence || "";
   if (hit.status === "漏字") {
-    let span = columns.right.span ?? (standard ? uniqueLocate(standard, String(hit.excel_value ?? "")) : null);
+    const span = columns.right.span ?? (standard && !columns.right.omit ? uniqueLocate(standard, String(hit.excel_value ?? "")) : null);
     if (!span || !standard) {
       const exp = String(hit.excel_value ?? "");
       if (!exp) return null;
@@ -298,7 +323,7 @@ export function spotLocus(hit: FieldHit): SpotLocus | null {
         title: REVIEW_COPY.missHere,
         detail: REVIEW_COPY.missedText(quoteOf(exp)),
         manuscript: null,
-        standard: bareMark(exp),
+        standard: null,
       };
     }
     const focused = focusSpan(standard, span, manuscript);
@@ -306,7 +331,7 @@ export function spotLocus(hit: FieldHit): SpotLocus | null {
     if (!quote) return null;
     const left = slicePoints(standard, Math.max(0, focused[0] - 12), focused[0]);
     const right = slicePoints(standard, focused[1], focused[1] + 12);
-    const caret = findTail(manuscript, left) ?? findHead(manuscript, right);
+    const caret = gapPosition(manuscript, left, right);
     return {
       kind: "miss",
       title: REVIEW_COPY.missHere,
@@ -315,7 +340,7 @@ export function spotLocus(hit: FieldHit): SpotLocus | null {
       standard: markClip(standard, focused),
     };
   }
-  let span = columns.left.span ?? (manuscript ? uniqueLocate(manuscript, String(hit.pdf ?? "")) : null);
+  const span = columns.left.span ?? (manuscript && !columns.left.omit ? uniqueLocate(manuscript, String(hit.pdf ?? "")) : null);
   if (!span || !manuscript) {
     const got = String(hit.pdf ?? "");
     if (!got) return null;
@@ -323,7 +348,7 @@ export function spotLocus(hit: FieldHit): SpotLocus | null {
       kind: "extra",
       title: REVIEW_COPY.extraHere,
       detail: REVIEW_COPY.extraText(quoteOf(got)),
-      manuscript: bareMark(got),
+      manuscript: null,
       standard: null,
     };
   }
@@ -332,7 +357,7 @@ export function spotLocus(hit: FieldHit): SpotLocus | null {
   if (!quote) return null;
   const left = slicePoints(manuscript, Math.max(0, focused[0] - 12), focused[0]);
   const right = slicePoints(manuscript, focused[1], focused[1] + 12);
-  const caret = standard ? findTail(standard, left) ?? findHead(standard, right) : null;
+  const caret = standard ? gapPosition(standard, left, right) : null;
   return {
     kind: "extra",
     title: REVIEW_COPY.extraHere,

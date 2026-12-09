@@ -188,7 +188,7 @@ describe("typeScale floors", () => {
 });
 
 describe("loadAppearance / saveAppearance", () => {
-  it("round-trips and falls back on junk JSON", () => {
+  it("migrates legacy color, retains preferences by account, and rejects junk JSON", () => {
     const mem = new Map<string, string>();
     const ls = {
       getItem(key: string) {
@@ -213,14 +213,22 @@ describe("loadAppearance / saveAppearance", () => {
       assert.deepEqual(loadAppearance(), APPEARANCE_DEFAULT);
       mem.set(APPEARANCE_KEY, '"just a string"');
       assert.deepEqual(loadAppearance(), APPEARANCE_DEFAULT);
-      saveAppearance({ ...APPEARANCE_DEFAULT, fontPx: 20 }, "ou_a");
-      saveAppearance({ ...APPEARANCE_DEFAULT, fontPx: 14 }, "ou_b");
-      assert.equal(loadAppearance("ou_a").fontPx, 20);
-      assert.equal(loadAppearance("ou_b").fontPx, 14);
-      mem.clear();
-      mem.set(APPEARANCE_KEY, JSON.stringify({ fontPx: 18, theme: "dark" }));
-      assert.equal(loadAppearance("ou_legacy").fontPx, 18);
-      assert.equal(loadAppearance("ou_legacy").theme, "dark");
+      const color = { ...APPEARANCE_DEFAULT, diffMarkers: "color", fontPx: 20 } satisfies typeof APPEARANCE_DEFAULT;
+      const off = { ...APPEARANCE_DEFAULT, diffMarkers: "off", fontPx: 14 } satisfies typeof APPEARANCE_DEFAULT;
+      assert.equal(parseAppearance(color).diffMarkers, "color");
+      saveAppearance(color, "ou_a");
+      assert.deepEqual(loadAppearance("ou_a"), color);
+      mem.set(`${APPEARANCE_KEY}:ou_b`, JSON.stringify(off));
+      assert.deepEqual(loadAppearance("ou_b"), off);
+
+      const legacy = { ...color, fontPx: 18, theme: "dark", glassStyle: "liquid", glassContrast: 24 };
+      mem.set(APPEARANCE_KEY, JSON.stringify(legacy));
+      mem.set(`${APPEARANCE_KEY}:ou_legacy`, JSON.stringify(legacy));
+      const migrated = { ...legacy, diffMarkers: "underline" };
+      assert.deepEqual(loadAppearance("ou_legacy"), migrated);
+      assert.deepEqual(loadAppearance("ou_without_preferences"), migrated);
+      assert.deepEqual(loadAppearance(), migrated);
+      assert.deepEqual(loadAppearance("ou_a"), color);
     } finally {
       if (prev) g.localStorage = prev;
       else delete g.localStorage;

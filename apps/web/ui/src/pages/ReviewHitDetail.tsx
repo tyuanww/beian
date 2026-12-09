@@ -6,7 +6,7 @@ import { spokenAsk } from "./hitText";
 import { allowedDecisions } from "./reviewDecisions";
 import { nativeEvidenceView } from "./nativeTextEvidence";
 import { reviewEvidence, type EvidenceText } from "./reviewEvidence";
-import { markedSlices, spanOmitReason, spotColumns, spotLocus, type LocusClip, type SpotColumn, type SpotSpan } from "./spotCopy";
+import { hasLongSpotEvidence, markedSlices, spanOmitReason, spotColumns, spotExcerpt, spotLocus, type LocusClip, type SpotColumn, type SpotSpan } from "./spotCopy";
 
 type Props = {
   hit: FieldHit;
@@ -28,66 +28,50 @@ type Props = {
   pendingEmpty?: boolean;
 };
 
-function SpacedReading({ text }: { text: string }) {
-  const parts = text.split(/(\s+)/u);
-  return (
-    <p className="review-evidence-value mono">
-      {parts.map((part, index) => (
-        /\s/u.test(part) ? (
-          <span key={index} className="review-space-box" role="img" aria-label={REVIEW_COPY.spaceLabel}>
-            <i aria-hidden="true" />
-          </span>
-        ) : <span key={index}>{part}</span>
-      ))}
-    </p>
-  );
+function ReadingText({ text, mark = false }: { text: string; mark?: boolean }) {
+  return text.split(/(\s+)/u).map((part, index) => {
+    if (!part) return null;
+    if (/\s/u.test(part)) {
+      return (
+        <span key={index} className={mark ? "review-space-box review-spot-space-mark" : "review-space-box"} role="img" aria-label={REVIEW_COPY.spaceLabel}>
+          <i aria-hidden="true" />
+        </span>
+      );
+    }
+    return <span key={index} className={mark ? "review-spot-mark" : undefined}>{part}</span>;
+  });
 }
 
 function MarkedReading({ text, span }: { text: string; span: SpotSpan | null }) {
   const slices = markedSlices(text, span);
   return (
     <p className="review-evidence-value mono">
-      {slices.map((slice, i) => slice.text.split(/(\s+)/u).map((part, j) => {
-        if (!part) return null;
-        const key = `${i}-${j}`;
-        if (/\s/u.test(part)) {
-          return (
-            <span key={key} className="review-space-box" role="img" aria-label={REVIEW_COPY.spaceLabel}>
-              <i aria-hidden="true" />
-            </span>
-          );
-        }
-        return slice.mark
-          ? <span key={key} className="review-spot-mark">{part}</span>
-          : <span key={key}>{part}</span>;
-      }))}
+      {slices.map((slice, i) => <ReadingText key={i} {...slice} />)}
     </p>
   );
 }
 
-function LocusLine({ label, clip }: { label: string; clip: LocusClip }) {
+function ExcerptReading({ clip }: { clip: LocusClip }) {
   return (
-    <p className="review-spot-locus-line">
-      <span className="review-evidence-label">{label}</span>
+    <p className="review-evidence-value mono review-spot-excerpt">
       {clip.before}
       {clip.gap ? (
-        <i className="review-spot-gap" aria-label={REVIEW_COPY.locusGap} />
+        <span className="review-spot-gap" role="img" aria-label={REVIEW_COPY.locusGap} />
       ) : (
-        <span className="review-spot-mark">{clip.mark}</span>
+        <ReadingText mark text={clip.mark} />
       )}
       {clip.after}
     </p>
   );
 }
 
-function SpotColumnView({ column }: { column: SpotColumn }) {
-  const reason = spanOmitReason(column);
+function SpotColumnView({ column, focus, expectsGap }: { column: SpotColumn; focus?: LocusClip | null; expectsGap?: boolean }) {
+  const clip = focus ?? spotExcerpt(column);
+  const reason = spanOmitReason(column, { clip, expectsGap });
   return (
     <section className="review-evidence-cell">
       {column.title ? <p className="review-evidence-label">{column.title}</p> : null}
-      {column.sentence
-        ? <MarkedReading text={column.sentence} span={column.span} />
-        : <p className="review-evidence-value mono">{column.body}</p>}
+      <ExcerptReading clip={clip} />
       {column.notes.map((note) => <p key={note} className="review-spot-aside">{note}</p>)}
       {reason ? <p className="review-spot-omit">{reason}</p> : null}
     </section>
@@ -98,7 +82,7 @@ function EvidenceBlock({ title, value, tone, spaced }: { title: string; value: E
   return (
     <section className={tone === "issue" ? "review-evidence-cell is-issue" : "review-evidence-cell"}>
       <p className="review-evidence-label">{title}</p>
-      {spaced ? <SpacedReading text={value.full} /> : <p className="review-evidence-value mono">{value.summary}</p>}
+      {spaced ? <MarkedReading text={value.full} span={null} /> : <p className="review-evidence-value mono">{value.summary}</p>}
       {value.expandable && !spaced ? (
         <details className="review-evidence-details">
           <summary>查看全部</summary>
@@ -149,17 +133,7 @@ export function ReviewHitDetail({
   const evidence = reviewEvidence(hit);
   const spanKey = `${hit.id ?? ""}:${hit.status ?? ""}:${hit.pdf_span?.join(",") ?? ""}:${hit.excel_span?.join(",") ?? ""}`;
   useLayoutEffect(() => {
-    if (surface !== "card") return;
-    const body = bodyRef.current;
-    if (!body) return;
-    if (body.querySelector(".review-spot-locus")) {
-      body.scrollTop = 0;
-      return;
-    }
-    const mark = body.querySelector(".review-spot-mark");
-    if (!(mark instanceof HTMLElement)) return;
-    const delta = mark.getBoundingClientRect().top - body.getBoundingClientRect().top;
-    body.scrollTop += delta - 8;
+    if (surface === "card" && bodyRef.current) bodyRef.current.scrollTop = 0;
   }, [surface, spanKey]);
   const spoken = spokenAsk(hit, hit.field, hasBox);
   const nativeEvidence = nativeEvidenceView(hit.native_text_evidence);
@@ -167,22 +141,28 @@ export function ReviewHitDetail({
   const noteDirty = note !== (hit.note ?? "");
   if (surface === "card") {
     const columns = spotColumns(hit);
-    const locus = spotLocus(hit);
+    const locus = spotLocus(hit, columns);
     return (
       <>
         <div className="review-spot-body" ref={bodyRef}>
           {locus ? (
             <section className="review-spot-locus" aria-label={locus.title}>
-              <h3>{locus.title}</h3>
               <p className="review-spot-locus-detail">{locus.detail}</p>
-              {locus.manuscript ? <LocusLine label={REVIEW_COPY.manuscriptRead} clip={locus.manuscript} /> : null}
-              {locus.standard ? <LocusLine label={REVIEW_COPY.excelStandard} clip={locus.standard} /> : null}
             </section>
           ) : null}
           <div className="review-evidence-grid">
-            <SpotColumnView column={columns.left} />
-            <SpotColumnView column={columns.right} />
+            <SpotColumnView column={columns.left} focus={locus?.manuscript} expectsGap={locus?.kind === "miss"} />
+            <SpotColumnView column={columns.right} focus={locus?.standard} expectsGap={locus?.kind === "extra"} />
           </div>
+          {hasLongSpotEvidence(columns.left) || hasLongSpotEvidence(columns.right) ? (
+            <details key={spanKey} className="review-evidence-details">
+              <summary>查看全文</summary>
+              <div className="review-evidence-grid">
+                <MarkedReading text={columns.left.body} span={columns.left.span} />
+                <MarkedReading text={columns.right.body} span={columns.right.span} />
+              </div>
+            </details>
+          ) : null}
           {hit.page_skew ? <p className="review-evidence-location">{REVIEW_COPY.pageSkew}</p> : null}
           {nativeEvidence ? <NativeEvidenceSection evidence={nativeEvidence} hitId={hit.id} /> : null}
         </div>

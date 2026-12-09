@@ -3,16 +3,7 @@ import type { ProbeResult } from "../api";
 export const SETUP_RETURN = "wb_setup_return_probe";
 export const SETUP_NEXT = "/settings?group=" + encodeURIComponent("开工板");
 
-export const PROBE_BY_GROUP: Record<string, string[]> = {
-  开工板: ["feishu", "lark", "baidu", "minimax", "python", "blender", "illustrator"],
-  飞书登录: ["feishu"],
-  飞书推送: ["lark"],
-  "百度 OCR": ["baidu"],
-  "MiniMax（可选）": ["minimax"],
-  本机依赖: ["python", "blender", "illustrator"],
-};
-
-export const VIRTUAL = new Set(["外观", "开工板", "费用账单"]);
+export const VIRTUAL = new Set(["外观", "开工板"]);
 
 export const BOARD_ROWS: {
   id: string;
@@ -23,11 +14,18 @@ export const BOARD_ROWS: {
   { id: "feishu", title: "登录设置", group: "飞书登录", kind: "wizard" },
   { id: "lark", title: "消息通知", group: "飞书推送", kind: "push" },
   { id: "baidu", title: "文字识别", group: "百度 OCR", kind: "wizard" },
-  { id: "minimax", title: "AI 复核", group: "MiniMax（可选）", kind: "wizard" },
   { id: "python", title: "Python", group: "本机依赖", kind: "retry" },
   { id: "blender", title: "Blender", group: "本机依赖", kind: "scan" },
   { id: "illustrator", title: "Illustrator", group: "本机依赖", kind: "scan" },
 ];
+
+export const PROBE_BY_GROUP: Record<string, string[]> = {
+  开工板: BOARD_ROWS.map((row) => row.id),
+  飞书登录: ["feishu"],
+  飞书推送: ["lark"],
+  "百度 OCR": ["baidu"],
+  本机依赖: ["python", "blender", "illustrator"],
+};
 
 export type WizardGuide = {
   intro: string;
@@ -36,7 +34,7 @@ export type WizardGuide = {
 
 export const WIZARD: Record<string, WizardGuide> = {
   飞书登录: {
-    intro: "连接飞书账号。",
+    intro: "配置同事如何用飞书账号进入备案。换入口时要同步飞书开放平台的回调地址。",
     steps: [
       "填写飞书应用信息。",
       "填写回调地址。",
@@ -52,25 +50,17 @@ export const WIZARD: Record<string, WizardGuide> = {
     ],
   },
   "百度 OCR": {
-    intro: "设置图片文字识别。",
+    intro: "从稿件图片中读取文字，帮助审稿台发现漏字和错字。",
     steps: [
       "填写文字识别服务密钥。",
       "保存设置。",
       "回到运行状态重新检查。",
     ],
   },
-  "MiniMax（可选）": {
-    intro: "设置 AI 复核。",
-    steps: [
-      "填写服务密钥。",
-      "选择可用模型。",
-      "保存后重新检查。",
-    ],
-  },
 };
 
 export const HOST_INTRO =
-  "检查服务器上的运行环境。";
+  "检查杭州服务器运行审稿和打样所需的 Python、Illustrator 和 Blender。";
 
 export const PUSH_INTRO =
   "向当前账号发送一条测试消息。";
@@ -95,11 +85,9 @@ export function shortGroupLabel(title: string): string {
   const labels: Record<string, string> = {
     外观: "外观",
     开工板: "运行状态",
-    费用账单: "费用",
     飞书登录: "登录设置",
     飞书推送: "消息通知",
     "百度 OCR": "文字识别",
-    "MiniMax（可选）": "AI 复核",
     本机依赖: "运行环境",
   };
   return labels[title] || title;
@@ -128,7 +116,6 @@ export function statusWord(
 ): { cls: string; text: string } {
   if (!r) return { cls: "is-idle", text: "未检查" };
   if ("pending" in r) return { cls: "is-wait", text: mode === "send" ? "发送中" : "检查中" };
-  if (r.ok && r.code === "disabled") return { cls: "is-ok", text: "未启用" };
   if (r.ok) return { cls: "is-ok", text: "正常" };
   if (r.code === "timeout") return { cls: "is-wait", text: "超时" };
   return { cls: "is-bad", text: "待处理" };
@@ -153,7 +140,7 @@ export function rowDetail(
     if (row.id === "lark" && r.ok) return `可以发给当前账号 · ${who}`;
     return r.message;
   }
-  return idleRowMessage(row.id, row.kind);
+  return idleRowMessage(row.kind);
 }
 
 export function foldCatalogReason(
@@ -167,19 +154,8 @@ export function foldCatalogReason(
   }
   if (group === "百度 OCR") {
     const ak = fields.find((f) => f.key === "BAIDU_OCR_API_KEY");
-    if (ak?.set || probeOk) {
-      return "文字识别已可用。密钥已收起。";
-    }
-  }
-  if (group === "MiniMax（可选）") {
-    const enabled = fields.find((f) => f.key === "MINIMAX_ENABLED");
-    const key = fields.find((f) => f.key === "MINIMAX_API_KEY");
-    if (enabled?.value === "false" || (probe && !("pending" in probe) && probe.code === "disabled")) {
-      return "AI 复核未启用。密钥已收起。";
-    }
-    if (key?.set || probeOk) {
-      return "AI 复核已可用。密钥已收起。";
-    }
+    if (probeOk) return "文字识别服务检查通过。密钥已收起。";
+    if (ak?.set) return "已填写文字识别密钥。";
   }
   return null;
 }
@@ -197,8 +173,7 @@ export function progressSpoken(probes: Record<string, ProbeResult | { pending: t
   return `${ok} / ${BOARD_ROWS.length} 正常`;
 }
 
-export function idleRowMessage(id: string, kind: (typeof BOARD_ROWS)[number]["kind"]): string {
-  if (id === "minimax") return "检查可用模型。";
+export function idleRowMessage(kind: (typeof BOARD_ROWS)[number]["kind"]): string {
   if (kind === "scan") return "请先检查运行环境。";
   if (kind === "push") return "点击发送测试。";
   return "点击检查。";

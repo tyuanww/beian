@@ -16,10 +16,14 @@ type SyntheticHit = {
   field: string;
   status: string;
   excel?: string;
+  excel_value?: string;
   pdf?: string;
   manuscript?: string;
   excel_row_count?: number;
   excel_standard?: string;
+  pdf_span?: [number, number];
+  pdf_span_omit?: "duplicate" | "unmatched";
+  excel_span_omit?: "duplicate" | "unmatched";
   page?: number;
   decision?: string;
   note?: string;
