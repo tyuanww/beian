@@ -2,7 +2,8 @@ import { useEffect, useMemo, useState } from "react";
 import { Alert, App, Button, Checkbox } from "antd";
 import { api, type MockupJob } from "../api";
 import { FrontConfirmPanel } from "./FrontConfirmPanel";
-import { MockupArtworkViewport, type ArtworkFit, type ArtworkSize } from "./MockupArtworkViewport";
+import type { ArtworkSize } from "./MockupArtworkViewport";
+import { MockupZoomableArtwork } from "./MockupZoomableArtwork";
 import {
   cartonFrontMaps,
   flatPouchFrontMap,
@@ -21,7 +22,6 @@ import {
 } from "./mockupStructure";
 
 const STRUCTURE_INPUT_GUIDE_KEY = "beian:structure-input-guide:v1";
-const STRUCTURE_PREVIEW_ZOOMS = [1, 1.5, 2, 3, 4, 6] as const;
 const autoSubmittedStructureJobs = new Set<string>();
 
 type Props = {
@@ -47,8 +47,6 @@ export function StructureConfirmPanel({ job, canConfirmStructure, canAdmin = fal
   const [layerSelectionError, setLayerSelectionError] = useState<string | null>(null);
   const [hoveredLayerId, setHoveredLayerId] = useState("");
   const [focusedLayerId, setFocusedLayerId] = useState("");
-  const [previewFit, setPreviewFit] = useState<ArtworkFit>("width");
-  const [previewScale, setPreviewScale] = useState(1);
   const [rasterSize, setRasterSize] = useState<ArtworkSize>();
   const [showLayerGuide, setShowLayerGuide] = useState(false);
   const [autoSubmittingLayers, setAutoSubmittingLayers] = useState(false);
@@ -96,20 +94,6 @@ export function StructureConfirmPanel({ job, canConfirmStructure, canAdmin = fal
     }
   }
 
-  function changePreviewScale(direction: -1 | 1) {
-    const currentIndex = STRUCTURE_PREVIEW_ZOOMS.findIndex((scale) => scale === previewScale);
-    const nextIndex = Math.min(
-      STRUCTURE_PREVIEW_ZOOMS.length - 1,
-      Math.max(0, (currentIndex < 0 ? 0 : currentIndex) + direction),
-    );
-    setPreviewScale(STRUCTURE_PREVIEW_ZOOMS[nextIndex]);
-  }
-
-  function fitPreview(fit: ArtworkFit) {
-    setPreviewFit(fit);
-    setPreviewScale(1);
-  }
-
   function toggleLayer(candidateId: string, checked: boolean) {
     setLayerSelectionError(null);
     if (checked && !selectedLayerSet.has(candidateId) && normalizedLayerIds.length >= 16) {
@@ -124,12 +108,16 @@ export function StructureConfirmPanel({ job, canConfirmStructure, canAdmin = fal
     });
   }
 
-  async function submitLayers() {
-    if (!canConfirmStructure || selectingLayers || !normalizedLayerIds.length || sameLayerSelection) return;
+  async function submitLayers(retryCurrent = false) {
+    if (!canConfirmStructure || selectingLayers || !normalizedLayerIds.length || sameLayerSelection !== retryCurrent) return;
     setSelectingLayers(true);
     setLayerSelectionError(null);
     try {
-      const next = await api.selectMockupStructureInput(job.id, normalizedLayerIds);
+      const next = await api.selectMockupStructureInput(
+        job.id,
+        normalizedLayerIds,
+        retryCurrent ? job.job_started_at ?? null : undefined,
+      );
       onConfirmed(next);
       message.success("已提交结构层，正在重新识别结构。");
     } catch (error) {
@@ -198,7 +186,7 @@ export function StructureConfirmPanel({ job, canConfirmStructure, canAdmin = fal
     let layerDescription = "勾选实际承载刀线、折线的图层，再重新识别结构。";
     if (!candidateCount) layerDescription = "请检查源稿中的刀版或刀线，再重新上传。";
     else if (pouchOutlineUnverified) layerDescription = issue;
-    else if (hadSelection) layerDescription = `${issue} 可以只留刀版再识别；系统仍会检查连续盒身和上下封口。`;
+    else if (hadSelection) layerDescription = issue;
     return (
       <div className="structure-confirm structure-input-confirm">
         <Alert
@@ -209,48 +197,8 @@ export function StructureConfirmPanel({ job, canConfirmStructure, canAdmin = fal
         />
         <div className="structure-confirm-layout structure-input-layout">
           <div className="structure-map-shell structure-input-preview">
-            <div className="structure-input-preview-toolbar" aria-label="结构图层预览缩放">
-              <span>高清分层预览</span>
-              <Button
-                aria-label="缩小结构预览"
-                disabled={!structureInput.image_url || previewScale === STRUCTURE_PREVIEW_ZOOMS[0]}
-                onClick={() => changePreviewScale(-1)}
-                size="small"
-              >
-                −
-              </Button>
-              <span className="structure-input-preview-scale" role="status">{Math.round(previewScale * 100)}%</span>
-              <Button
-                aria-label="放大结构预览"
-                disabled={!structureInput.image_url || previewScale === STRUCTURE_PREVIEW_ZOOMS[STRUCTURE_PREVIEW_ZOOMS.length - 1]}
-                onClick={() => changePreviewScale(1)}
-                size="small"
-              >
-                +
-              </Button>
-              <Button
-                aria-label="适应结构预览"
-                aria-pressed={previewFit === "whole" && previewScale === 1}
-                disabled={!structureInput.image_url}
-                onClick={() => fitPreview("whole")}
-                size="small"
-              >
-                整图
-              </Button>
-              <Button
-                aria-pressed={previewFit === "width" && previewScale === 1}
-                disabled={!structureInput.image_url}
-                onClick={() => fitPreview("width")}
-                size="small"
-              >
-                适合宽度
-              </Button>
-            </div>
-            <MockupArtworkViewport
-              className="structure-input-preview-viewport"
-              fit={previewFit}
+            <MockupZoomableArtwork
               label="查看结构图层预览"
-              scale={previewScale}
               sourceSize={structureInput.image_url ? previewSize : undefined}
             >
               {structureInput.image_url && layerPreview ? (
@@ -299,7 +247,7 @@ export function StructureConfirmPanel({ job, canConfirmStructure, canAdmin = fal
               ) : (
                 <div className="structure-input-preview-empty">原稿预览暂不可用，请按图层查看。</div>
               )}
-            </MockupArtworkViewport>
+            </MockupZoomableArtwork>
             <div className="structure-map-caption">
               <p>
                 {layerPreview
@@ -387,26 +335,19 @@ export function StructureConfirmPanel({ job, canConfirmStructure, canAdmin = fal
               ) : (
                 <span>
                   {canConfirmStructure
-                    ? sameLayerSelection && currentLayerIds.length
-                      ? "请增删至少一个图层后再试。"
-                      : normalizedLayerIds.length
-                        ? `已选 ${normalizedLayerIds.length} 个图层，可以重新识别。`
-                        : "请至少选择一个真实结构图层。"
+                    ? normalizedLayerIds.length
+                      ? `已选 ${normalizedLayerIds.length} 个图层，可以重新识别。`
+                      : "请至少选择一个真实结构图层。"
                     : "当前账号不能选择结构图层。"}
                 </span>
               )}
               <Button
                 type="primary"
-                disabled={
-                  !canConfirmStructure
-                  || !normalizedLayerIds.length
-                  || sameLayerSelection
-                  || selectingLayers
-                }
+                disabled={!canConfirmStructure || !normalizedLayerIds.length || selectingLayers}
                 loading={selectingLayers}
-                onClick={() => void submitLayers()}
+                onClick={() => void submitLayers(sameLayerSelection)}
               >
-                重新识别结构
+                {sameLayerSelection && normalizedLayerIds.length ? "按当前图层重新识别" : "重新识别结构"}
               </Button>
             </div>
           </div>

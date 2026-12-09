@@ -2,7 +2,7 @@ import { useMemo, useRef, useState } from "react";
 import { Alert, App, Button, Checkbox } from "antd";
 import { api, type MockupJob } from "../api";
 import { InlineAlert } from "../chrome/InlineAlert";
-import { MockupFrontArtworkViewer } from "./MockupFrontArtworkViewer";
+import { MockupZoomableArtwork } from "./MockupZoomableArtwork";
 import { illustratorLayerPreviewD, structureConfirmationErrorCopy, type FrontConfirmationMap } from "./mockupStructure";
 
 type Layer = "knife" | "print" | "process";
@@ -80,7 +80,7 @@ export function FrontConfirmPanel({ job, kind, maps, artwork, canConfirm, onConf
       </InlineAlert>
       <div className="structure-confirm-layout">
         <div className="structure-map-shell structure-front-map-shell">
-          <MockupFrontArtworkViewer sourceSize={{ width: map.viewBox[2], height: map.viewBox[3] }}>
+          <MockupZoomableArtwork label="查看包装展开图" sourceSize={{ width: map.viewBox[2], height: map.viewBox[3] }}>
             <svg className="structure-map" data-show-knife={!hiddenLayers.includes("knife")}
               viewBox={map.viewBox.join(" ")} role="group" aria-label="包装展开图">
               {image && pageSize ? (
@@ -115,7 +115,7 @@ export function FrontConfirmPanel({ job, kind, maps, artwork, canConfirm, onConf
                 );
               })}
             </svg>
-          </MockupFrontArtworkViewer>
+          </MockupZoomableArtwork>
           {artworkMissing || !artworkReady || maps.length > 1 ? (
             <div className="structure-map-caption">
               {artworkMissing ? <p role="status">原稿预览暂不可用，不能可靠判断正面。请重新打开此单。</p>

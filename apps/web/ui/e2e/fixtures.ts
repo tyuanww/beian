@@ -91,6 +91,7 @@ export type SyntheticMockup = {
   created_at?: string;
   owner?: string;
   job_status?: string;
+  job_started_at?: string;
   job_stage?: string;
   job_stage_label?: string;
   queue_ahead?: number;

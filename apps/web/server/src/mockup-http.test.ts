@@ -817,6 +817,81 @@ describe("mockup structure input http", () => {
     }
   });
 
+  it("rejects a same-layer replay after the next structure attempt returns to waiting input", async () => {
+    const { setJobsTestHooks, resetJobsTestHooks } = await import("./jobs.js");
+    const id = "feed6000feed";
+    const { candidateId, candidateIds, dir } = seedStructureInputJob(id, "ou_structure_retry_owner", ["刀版", "表格"]);
+    const previous = readMockupFromDisk(id);
+    assert.ok(previous);
+    saveMockup({ ...previous, structure_input_selection_ids: [candidateId] });
+    const admin = issueSessionForTest("管理员", "admin", "ou_structure_retry_admin");
+    const reviewer = issueSessionForTest("审稿", "reviewer", "ou_structure_retry_reviewer");
+    const selection = (token: string, payload: object) => app.request(`/api/mockups/${id}/structure/input`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const candidate_ids = [candidateId];
+    const retry = { candidate_ids, retry_started_at: null };
+    const ordinary = await selection(admin.token, { candidate_ids });
+    assert.equal((await ordinary.json()).job_status, "waiting_input");
+    assert.equal((await selection(reviewer.token, retry)).status, 403);
+    assert.equal((await selection(admin.token, { ...retry, retry_started_at: "2026-11-24T09:00:00.000Z" })).status, 409);
+    assert.equal((await selection(admin.token, { ...retry, candidate_ids: candidateIds })).status, 409);
+    assert.equal(readMockupFromDisk(id)?.job_status, "waiting_input");
+
+    let releaseRun!: () => void;
+    const runningGate = new Promise<void>((resolve) => { releaseRun = resolve; });
+    let starts = 0;
+    setJobsTestHooks({
+      runStructure: async () => {
+        starts += 1;
+        await runningGate;
+        return {
+          code: 1,
+          stdout: "",
+          timedOut: false,
+          stderr: JSON.stringify({
+            kind: "structure_resolution",
+            structure_status: "review_required",
+            code: "structure_box_net_missing",
+            resolution_path: join(dir, "structure_resolution.json"),
+            details: { source_sha256: "7".repeat(64) },
+          }),
+        };
+      },
+    });
+    try {
+      const admitted = await selection(admin.token, retry);
+      assert.equal(admitted.status, 200);
+      const running = await admitted.json();
+      assert.equal(running.id, id);
+      assert.equal(running.job_status, "running");
+      assert.equal(running.structure_status, "analyzing");
+      const persisted = readMockupFromDisk(id);
+      assert.deepEqual(persisted?.structure_input_selection_ids, candidate_ids);
+
+      const repeat = await selection(admin.token, retry);
+      assert.equal(repeat.status, 200);
+      assert.equal((await repeat.json()).job_started_at, running.job_started_at);
+      assert.equal(starts, 1);
+
+      releaseRun();
+      const held = await waitMockup(id, true);
+      assert.equal(held.job_status, "waiting_input");
+      assert.ok(held.job_started_at);
+      assert.equal(held.job_finished_at, undefined);
+      assert.equal((await selection(admin.token, retry)).status, 409);
+      assert.equal(starts, 1);
+      assert.equal((await selection(admin.token, { ...retry, retry_started_at: held.job_started_at })).status, 200);
+      assert.equal(starts, 2);
+    } finally {
+      releaseRun();
+      await waitMockup(id, true);
+      resetJobsTestHooks();
+    }
+  });
+
   it("rechecks the current job after a slow request body instead of applying a stale selection", async () => {
     const { setJobsTestHooks, resetJobsTestHooks } = await import("./jobs.js");
     const id = "feed2000feed";
