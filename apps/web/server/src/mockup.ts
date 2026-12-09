@@ -1259,15 +1259,6 @@ function positiveDimensions(value: unknown): StructureNetProposal["dimensions_mm
   return { width, depth, height };
 }
 
-export function loadStructurePreview(job: MockupJob): {
-  faces: StructurePreviewFace[];
-  net_proposals: StructureNetProposal[];
-  page_size_mm?: [number, number];
-  image_url?: string;
-} | undefined {
-  return structurePreviewFromResolution(job, readStructureResolution(job));
-}
-
 function structurePreviewFromResolution(
   job: MockupJob,
   resolution: StructureResolution | undefined,

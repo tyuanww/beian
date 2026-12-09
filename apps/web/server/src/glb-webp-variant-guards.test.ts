@@ -104,7 +104,6 @@ const WRITE_SITES: WriteSite[] = [
   { file: "apps/web/server/src/glbWebpVariant.ts", code: "writeFileSync(metaTmp, JSON.stringify(meta));", glb: false },
   // ---- 其他（非 GLB） ----
   { file: "apps/web/server/src/aiRaster.ts", code: "fs.writeFileSync(png, Buffer.from('89504e470d0a1a0a', 'hex'));", glb: false },
-  { file: "apps/web/server/src/aiRaster.ts", code: "writeFileSync(png, Buffer.from(\"89504e470d0a1a0a\", \"hex\"));", glb: false },
   { file: "apps/web/server/src/auth.ts", code: "writeFileSync(sessionsPath(), JSON.stringify(obj, null, 2), { mode: 0o600 });", glb: false },
   { file: "apps/web/server/src/auth.ts", code: "writeFileSync(", glb: false },
   { file: "apps/web/server/src/auth.ts", code: "writeFileSync(usersPath(), JSON.stringify({ users: list }, null, 2) + \"\\n\", { mode: 0o600 });", glb: false },

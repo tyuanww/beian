@@ -45,7 +45,36 @@ test("审稿台四栏用一行品名和进度或状态，日期单独落在底�
   const genericRunning = page.locator(".review-card").filter({ hasText: "无阶段对照产品" });
   await expect(genericRunning.locator(".review-card-summary-state")).toHaveText("检查中 · 大约还要 40 秒");
   await expect(genericRunning.locator(".review-card-time")).toContainText("2026-08-26");
+  const waiting = page.locator(".review-card").filter({ hasText: "待审核产品" });
+  const submitted = page.locator(".review-card").filter({ hasText: "已签字产品" });
+  await expect(page.getByText("等待确认。", { exact: true })).toHaveCount(0);
+  await expect.poll(async () => {
+    const [waitingBounds, submittedBounds] = await Promise.all([waiting.boundingBox(), submitted.boundingBox()]);
+    return waitingBounds && submittedBounds ? Math.abs(waitingBounds.y - submittedBounds.y) : Infinity;
+  }).toBeLessThanOrEqual(1);
 
   await page.locator(".review-card").filter({ hasText: "对照百分比产品" }).click();
   await expect(page).toHaveURL(`/review/${running.id}`);
+});
+
+test("窄屏待确认卡紧跟标题，仍能打开审稿单", async ({ page, syntheticApi }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const review = reviewTask("333333333333");
+  review.product_name = "窄屏待审核产品";
+  review.title = review.product_name;
+  syntheticApi.tasks.push(review);
+
+  await page.goto("/reviewup");
+  const column = page.locator(".review-col").filter({
+    has: page.locator(".review-col-head").getByText("待确认", { exact: true }),
+  });
+  const card = column.locator(".review-card").filter({ hasText: review.product_name });
+  await expect(card).toBeVisible();
+  await expect.poll(async () => {
+    const head = await column.locator(".review-col-head").boundingBox();
+    const item = await card.boundingBox();
+    return head && item ? Math.abs(item.y - head.y - head.height) : Infinity;
+  }).toBeLessThanOrEqual(1);
+  await card.click();
+  await expect(page).toHaveURL(`/review/${review.id}`);
 });

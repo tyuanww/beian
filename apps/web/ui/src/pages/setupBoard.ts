@@ -1,7 +1,6 @@
 import type { ProbeResult } from "../api";
 
 export const SETUP_RETURN = "wb_setup_return_probe";
-export const SETUP_NEXT = "/settings?group=" + encodeURIComponent("开工板");
 
 export const VIRTUAL = new Set(["外观", "开工板"]);
 
@@ -61,9 +60,6 @@ export const WIZARD: Record<string, WizardGuide> = {
 
 export const HOST_INTRO =
   "检查杭州服务器运行审稿和打样所需的 Python、Illustrator 和 Blender。";
-
-export const PUSH_INTRO =
-  "向当前账号发送一条测试消息。";
 
 export function settingsGroupPath(group: string): string {
   return "/settings?group=" + encodeURIComponent(group);
