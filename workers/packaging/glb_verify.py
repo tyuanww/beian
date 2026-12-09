@@ -961,12 +961,6 @@ def compare_glb_pbr_capability(
         if isinstance(material, Mapping)
         and _normalized_name(material.get("name")) in {f"mat_{face}" for face in SEMANTIC_FACES}
     ]
-    core_indexes = [
-        index
-        for index, material in enumerate(materials)
-        if isinstance(material, Mapping)
-        and _normalized_name(material.get("name")) == "mat_paperboardedge"
-    ]
     observed_clearcoat = bool(face_materials) and all(
         _effective_clearcoat_factors(material) is not None for material in face_materials
     )

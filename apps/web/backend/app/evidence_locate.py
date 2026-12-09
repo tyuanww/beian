@@ -305,8 +305,6 @@ def locate_phrase_span(
     # 短句拒绝超宽框（防「涂精华液」吞整行/跨栏）
     max_w = 520 if len(q) >= 12 else (360 if len(q) >= 6 else 280)
     if int(out.get("width") or 0) > max_w and len(boxes) > 1:
-        # 回退为最高分单字框
-        single = max(boxes, key=lambda b: int(b.get("width") or 0) * 0 + 1)
         # 取中间词更稳
         mid = boxes[len(boxes) // 2]
         out = dict(mid)

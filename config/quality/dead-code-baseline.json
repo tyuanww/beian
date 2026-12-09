@@ -5,7 +5,6 @@
   "findings": [
     {"tool":"knip","kind":"binaries","path":"apps/web/ui/package.json","symbol":"tsx","line":0,"confidence":100},
     {"tool":"knip","kind":"dependencies","path":"apps/web/ui/package.json","symbol":"@ant-design/icons","line":17,"confidence":100},
-    {"tool":"knip","kind":"exports","path":"apps/web/server/src/aiRaster.ts","symbol":"writePlaceholderPng","line":77,"confidence":100},
     {"tool":"knip","kind":"exports","path":"apps/web/server/src/auth.ts","symbol":"allowedTenantKey","line":215,"confidence":100},
     {"tool":"knip","kind":"exports","path":"apps/web/server/src/auth.ts","symbol":"pkcePair","line":338,"confidence":100},
     {"tool":"knip","kind":"exports","path":"apps/web/server/src/auth.ts","symbol":"rememberTenantKey","line":224,"confidence":100},
@@ -16,7 +15,6 @@
     {"tool":"knip","kind":"exports","path":"apps/web/server/src/config.ts","symbol":"WEB_ROOT","line":8,"confidence":100},
     {"tool":"knip","kind":"exports","path":"apps/web/server/src/illustratorAgent.ts","symbol":"ILLUSTRATOR_AGENT_SCRIPT","line":10,"confidence":100},
     {"tool":"knip","kind":"exports","path":"apps/web/server/src/mockup.ts","symbol":"findBlender","line":106,"confidence":100},
-    {"tool":"knip","kind":"exports","path":"apps/web/server/src/mockup.ts","symbol":"loadStructurePreview","line":281,"confidence":100},
     {"tool":"knip","kind":"exports","path":"apps/web/server/src/mockup.ts","symbol":"mockupOwner","line":151,"confidence":100},
     {"tool":"knip","kind":"exports","path":"apps/web/server/src/releaseAdmission.ts","symbol":"RELEASE_DRAIN_LEASE_MS","line":7,"confidence":100},
     {"tool":"knip","kind":"exports","path":"apps/web/server/src/settings.ts","symbol":"CATALOG","line":29,"confidence":100},
@@ -36,8 +34,6 @@
     {"tool":"knip","kind":"exports","path":"apps/web/ui/src/chrome/appearance.ts","symbol":"appearanceStorageKey","line":15,"confidence":100},
     {"tool":"knip","kind":"exports","path":"apps/web/ui/src/pages/pinBox.ts","symbol":"boxPixels","line":71,"confidence":100},
     {"tool":"knip","kind":"exports","path":"apps/web/ui/src/pages/reviewMedia.ts","symbol":"REVIEW_MEDIA_TIMEOUT_MS","line":23,"confidence":100},
-    {"tool":"knip","kind":"exports","path":"apps/web/ui/src/pages/setupBoard.ts","symbol":"PUSH_INTRO","line":75,"confidence":100},
-    {"tool":"knip","kind":"exports","path":"apps/web/ui/src/pages/setupBoard.ts","symbol":"SETUP_NEXT","line":4,"confidence":100},
     {"tool":"knip","kind":"exports","path":"apps/web/ui/src/pages/uploadDesk.ts","symbol":"receiptDisplayTitle","line":29,"confidence":100},
     {"tool":"knip","kind":"exports","path":"apps/web/ui/src/theme.ts","symbol":"theme","line":81,"confidence":100},
     {"tool":"knip","kind":"file","path":"workers/packaging/illustrator/create_smoke_fixture.jsx","symbol":"","line":0,"confidence":100},
@@ -51,8 +47,6 @@
     {"tool":"knip","kind":"types","path":"apps/web/server/src/uploads.ts","symbol":"UploadSessionFile","line":51,"confidence":100},
     {"tool":"knip","kind":"types","path":"apps/web/server/src/uploads.ts","symbol":"UploadSessionStartInput","line":72,"confidence":100},
     {"tool":"knip","kind":"types","path":"apps/web/ui/src/pages/deskBoard.ts","symbol":"DeskStatusColor","line":19,"confidence":100},
-    {"tool":"knip","kind":"unlisted","path":"workers/packaging/ppt/build_product_ppt.mjs","symbol":"@oai/artifact-tool","line":3,"confidence":100},
-    {"tool":"vulture","kind":"import","path":"apps/web/backend/app/inci_normalize.py","symbol":"Iterable","line":9,"confidence":90},
-    {"tool":"vulture","kind":"import","path":"workers/packaging/structure_v2/topology.py","symbol":"Iterable","line":12,"confidence":90}
+    {"tool":"knip","kind":"unlisted","path":"workers/packaging/ppt/build_product_ppt.mjs","symbol":"@oai/artifact-tool","line":3,"confidence":100}
   ]
 }

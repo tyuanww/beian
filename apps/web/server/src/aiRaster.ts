@@ -1,6 +1,5 @@
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync } from "node:fs";
 import { illustratorBin } from "./settings.js";
 
 export type RasterResult = { ok: boolean; png?: string; message: string };
@@ -72,10 +71,4 @@ export function rasterAiFile(opts: {
       resolve({ ok: false, message: stderr.trim() || "转图失败，最后一行不是 JSON" });
     });
   });
-}
-
-export function writePlaceholderPng(dir: string): string {
-  const png = join(dir, "ai-raster.png");
-  writeFileSync(png, Buffer.from("89504e470d0a1a0a", "hex"));
-  return png;
 }

@@ -11,7 +11,7 @@ from collections import defaultdict
 import hashlib
 import json
 import math
-from typing import Any, Iterable, Mapping
+from typing import Any, Mapping
 
 try:
     from shapely import STRtree, line_merge, polygonize_full, snap, unary_union

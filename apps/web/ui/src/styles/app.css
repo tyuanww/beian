@@ -818,6 +818,11 @@ html[data-theme="dark"] .workspace {
   flex: none;
 }
 
+.review-col-hint:empty {
+  min-block-size: 1.5em;
+  min-block-size: 1lh;
+}
+
 .review-col-list {
   display: flex;
   flex-direction: column;
@@ -2139,35 +2144,6 @@ html[data-theme="dark"] .apple-slider::-moz-range-thumb {
     opacity: 1;
     transform: none;
   }
-}
-
-.history-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.history-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  width: 100%;
-  text-align: left;
-  padding: 14px 16px;
-  border: 0;
-  border-radius: 14px;
-  background: var(--col);
-}
-
-.history-row:hover {
-  background: var(--accent-soft);
-}
-
-.history-kind {
-  font-size: 12px;
-  color: var(--accent);
-  margin-bottom: 4px;
 }
 
 .history-filterbar {
@@ -4430,6 +4406,10 @@ html[data-theme="dark"] .notes.is-float {
   .review-col {
     min-height: 280px;
     max-height: 420px;
+  }
+
+  .review-col-hint:empty {
+    display: none;
   }
 
   .review-desk {

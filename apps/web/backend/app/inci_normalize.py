@@ -6,7 +6,6 @@ INCI / 成分名 OCR 变体归一（护肤品）
 from __future__ import annotations
 
 import re
-from typing import Iterable
 
 # (pattern, canonical) — 用于归一化后再匹配
 INCI_ALIASES: list[tuple[str, str]] = [

@@ -4,7 +4,7 @@ import { deskCardState, deskClock, deskShortId, type DeskCardRow } from "./deskB
 
 type Props = {
   title: string;
-  hint: string;
+  hint?: string;
   rows: DeskCardRow[];
   onOpen: (id: string) => void;
 };
@@ -22,7 +22,7 @@ export function DeskCol({ title, hint, rows, onOpen }: Props) {
           </Button>
         </div>
       </div>
-      <p className="review-col-hint">{hint}</p>
+      <p className="review-col-hint" aria-hidden={hint ? undefined : true}>{hint}</p>
       <div className="review-col-list">
         {rows.length === 0 ? <div className="review-col-empty" /> : null}
         {rows.map((row) => (
