@@ -41,6 +41,7 @@ import { COOKIE, DATA_DIR, HOST, PORT, REPO_ROOT, UI_DIST, UI_PUBLIC, cookieSecu
 import { billingSnapshot, loadVendorBills, resetBillingCache } from "./billing.js";
 import { notifyTaskComplete, sendText } from "./notify.js";
 import {
+  confirmFlatPouchFront,
   decorateQueueAhead,
   enqueue,
   enqueueRenderGenerationMutation,
@@ -93,7 +94,7 @@ import {
 } from "./auth.js";
 import { compressionZipStream } from "./compressionZip.js";
 import {
-  assertBlenderReady,
+  defaultTemplatePath,
   acceptStructureConfirmation,
   assertCanManageMockup,
   beginStructureConfirmation,
@@ -189,7 +190,7 @@ type NodeBindings = HttpBindings | Http2Bindings;
 type Env = { Bindings: NodeBindings; Variables: { session: Session; uploadTrace?: UploadTrace } };
 
 const app = new Hono<Env>();
-const VERSION = "0.31.1.40";
+const VERSION = "0.31.1.41";
 
 const STRUCTURE_INPUT_BODY_BYTES = 16 * 1024;
 
@@ -283,6 +284,7 @@ function generationHttpError(c: Context, error: unknown): Response {
     runtime_quality_unwired:"产物校验尚未接通，暂不能重新出图", production_registration_disabled:"重新出图尚未开放，历史仍可查看",
     process_containment_unavailable:"执行环境尚未就绪", upgrade_unwired:"新版出图尚未开放",
     upgrade_candidate_identity_invalid:"候选身份无效，暂不能升级", source_changed:"底稿已变化，请重新核对",
+    flat_pouch:"这单只提供片装平面图。",
   };
   if (!messages[reason]) reason = status === 400 ? "payload_invalid" : "generation_corrupt";
   return c.json({code:e.code?.startsWith("render_generation_") ? e.code : "render_generation_invalid",
@@ -1003,7 +1005,7 @@ app.post("/api/mockups/start", async (c) => {
     }
     let illustratorExecutable: string;
     try {
-      assertBlenderReady();
+      defaultTemplatePath();
       illustratorExecutable = assertIllustratorReady();
       assertIllustratorAgentReady();
     } catch (e) {
@@ -1035,6 +1037,7 @@ app.post("/api/mockups/start", async (c) => {
       job = queueMockup({
         id,
         sourcePath: src,
+        sourceFilename: ai.name,
         sourceReceipt: receiptId,
         ownerId: viewerFromSession(s).id,
         displayName: s.display_name,
@@ -1165,8 +1168,16 @@ app.post(
 app.post("/api/mockups/:id/structure", async (c) => {
   const s = need(c, "confirm_structure", "当前账号不能确认包装结构");
   const id = assertTid(c.req.param("id"));
-  const body = (await c.req.json().catch(() => ({}))) as { anchor?: unknown };
-  if (!body.anchor || typeof body.anchor !== "object" || Array.isArray(body.anchor)) {
+  const body: unknown = await c.req.json().catch(() => ({}));
+  if (body && typeof body === "object" && "flat_face" in body) {
+    const face = body.flat_face;
+    if ((face !== "front" && face !== "back") || "anchor" in body) {
+      throw new HTTPException(400, { message: "请选择一面袋片作为正面" });
+    }
+    return c.json(decorateQueueAhead([publishMockup(confirmFlatPouchFront(id, face), s)])[0]);
+  }
+  if (!body || typeof body !== "object" || !("anchor" in body)
+    || !body.anchor || typeof body.anchor !== "object" || Array.isArray(body.anchor)) {
     throw new HTTPException(400, { message: "请选择完整盒型和正面" });
   }
   const value = body.anchor as Record<string, unknown>;
@@ -1185,6 +1196,7 @@ app.post("/api/mockups/:id/structure", async (c) => {
   }
   const job = getJob(id);
   if (!job) throw new HTTPException(404, { message: "没有这单打样" });
+  if (job.flat_pouch_faces) throw new HTTPException(409, { message: "这单只提供片装平面图。" });
   const rotatingDone = s.role === "admin"
     && job.structure_status === "ready"
     && (job.status === "done" || job.job_status === "succeeded");
@@ -1684,6 +1696,7 @@ function studioDownloadContext(c: Context<Env>, id: string) {
   if (!owner) throw new HTTPException(403, { message: "成片下载需要已绑定账号" });
   const job = readMockupFromDisk(assertTid(id));
   if (!job) throw new HTTPException(404, { message: "没有这单打样" });
+  if (job.flat_pouch_faces) throw new HTTPException(409, { message: "这单只提供片装平面图。" });
   c.header("Cache-Control", "private, no-store");
   return { job, owner };
 }
@@ -1735,7 +1748,7 @@ app.get("/api/mockups/:id/files/:key", async (c) => {
   const job = getJob(assertTid(c.req.param("id")));
   if (!job) throw new HTTPException(404, { message: "没有这单打样" });
   if (key === "print_faces_zip") {
-    const entries = printFacesZipEntries(job.id);
+    const entries = job.flat_pouch_faces ? null : printFacesZipEntries(job.id);
     if (!entries) throw new HTTPException(404, { message: "六面印刷图还不齐" });
     const headers = {
       "Content-Type": "application/zip",
@@ -1837,6 +1850,7 @@ app.get("/api/mockups/:id/structure-input-preview", (c) => {
   need(c, "read");
   const job = getJob(assertTid(c.req.param("id")));
   if (!job) throw new HTTPException(404, { message: "没有这单打样" });
+  if (job.flat_pouch_faces) throw new HTTPException(404, { message: "结构层原稿预览还没有" });
   const path = job.structure_input_preview_path || job.structure_artwork_preview_path;
   if (!isMockupJobFile(job.id, path) || !pngMagicAt(path)) {
     throw new HTTPException(404, { message: "结构层原稿预览还没有" });

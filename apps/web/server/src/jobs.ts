@@ -15,10 +15,13 @@ import {
   applyRenderGenerationPatch,
   assertCanManageMockup,
   acceptStructureConfirmation,
+  awaitingFlatPouchFront,
   beginStructureConfirmation,
+  bindFlatPouchPreflight,
   collectOutputs,
   fileOf,
   finishStructureConfirmation,
+  flatPouchFaceNames,
   generationManagedReject,
   isGenerationManagedMockup,
   isMockupJobFile,
@@ -29,6 +32,8 @@ import {
   mockupProjectCode,
   mockupRenderPlanBytes,
   mockupStoreSnapshot,
+  mockupStructureArtworkPreviewPath,
+  mockupUnfoldedPrint,
   prepareStructureConfirmation,
   printFacesPublicationMarker,
   printFaceRepairSource,
@@ -44,6 +49,9 @@ import {
   stampAutoConfirmed,
   structureConfirmationActive,
   uniqueConfirmableAnchor,
+  verifiedMockupPng,
+  type FlatPouchFace,
+  type FlatPouchFaceCount,
   type MockupJob,
   type PublicRenderMutationSummary,
   type RenderGenerationIdempotencyFact,
@@ -109,7 +117,6 @@ import {
   UnfoldedPrintHttpError,
   parseUnfoldedPublishStdout,
   pdfHeaderRegularFile,
-  projectUnfoldedPrint,
   readUnfoldedSourcePlan,
   sha256RegularFile,
   unfoldedWorkerFailureReason,
@@ -583,6 +590,7 @@ function printFaceSourceHash(job: MockupJob): string {
 export async function repairMockupPrintFaces(id: string, viewer: Viewer): Promise<MockupJob> {
   const job = readMockupFromDisk(id);
   if (!job) throw Object.assign(new Error("没有这单打样"), { status: 404 });
+  if (job.flat_pouch_faces) throw Object.assign(new Error("这单只提供片装平面图。"), { status: 409 });
   if (isGenerationManagedMockup(job)) throw generationManagedReject("print-faces");
   if (printFaceRepairActive(job)) return job;
   if (job.render_mutation?.status === "queued" || job.render_mutation?.status === "running"
@@ -714,17 +722,6 @@ function recoverPrintFaceRepairsOnBoot(): void {
   }
 }
 
-function unfoldedPublic(job: MockupJob) {
-  const root = mockupJobDir(job.id);
-  return projectUnfoldedPrint({
-    request: job.unfolded_print_request,
-    asset: job.unfolded_print_asset,
-    generationId: job.current_render_generation_id || "",
-    sourceSha256: sha256RegularFile(join(root, UNFOLDED_SOURCE_NAME), root, UNFOLDED_SOURCE_MAX_BYTES),
-    pdfReady: pdfHeaderRegularFile(join(root, "assets", UNFOLDED_PRINT_NAME), root),
-  });
-}
-
 function unfoldedHostReady(): boolean {
   if (process.env.VITEST === "1") return hooks.illustratorHostReady === true;
   const status = readIllustratorAgentStatus();
@@ -760,7 +757,7 @@ function failUnfolded(job: MockupJob, viewer: Viewer, reason: UnfoldedReason, mo
     error: UNFOLDED_MESSAGE[reason],
   };
   saveMockup(job);
-  throw new UnfoldedPrintHttpError(409, reason, unfoldedPublic(readMockupFromDisk(job.id) || job));
+  throw new UnfoldedPrintHttpError(409, reason, mockupUnfoldedPrint(readMockupFromDisk(job.id) || job));
 }
 
 function unfoldedDrift(job: MockupJob, request: UnfoldedPrintRequest): "source_missing" | "source_changed" | null {
@@ -1171,12 +1168,12 @@ async function recoverUnfoldedSource(job: MockupJob, viewer: Viewer, root: strin
     const fresh = readMockupFromDisk(job.id);
     if (!fresh) throw Object.assign(new Error("没有这单打样"), { status: 404 });
     assertCanManageMockup(fresh, viewer);
-    if (unfoldedPrintActive(fresh) || unfoldedPublic(fresh).status === "ready") return fresh;
-    if (unfoldedBusy(fresh)) throw new UnfoldedPrintHttpError(409, "busy", unfoldedPublic(fresh));
+    if (unfoldedPrintActive(fresh) || mockupUnfoldedPrint(fresh).status === "ready") return fresh;
+    if (unfoldedBusy(fresh)) throw new UnfoldedPrintHttpError(409, "busy", mockupUnfoldedPrint(fresh));
     const current = unfoldedRecoveryInputs(fresh);
     if (fresh.current_render_generation_id !== job.current_render_generation_id
       || current?.sourceSha !== inputs.sourceSha || current.resolutionSha !== inputs.resolutionSha) {
-      throw new UnfoldedPrintHttpError(409, "source_changed", unfoldedPublic(fresh));
+      throw new UnfoldedPrintHttpError(409, "source_changed", mockupUnfoldedPrint(fresh));
     }
     const rootSource = join(root, UNFOLDED_SOURCE_NAME);
     if (sha256RegularFile(rootSource, root, UNFOLDED_SOURCE_MAX_BYTES)) return fresh;
@@ -1196,8 +1193,9 @@ export async function requestUnfoldedPrint(id: string, viewer: Viewer): Promise<
   const job = readMockupFromDisk(id);
   if (!job) throw Object.assign(new Error("没有这单打样"), { status: 404 });
   assertCanManageMockup(job, viewer);
-  if (unfoldedPublic(job).status === "ready" || unfoldedPrintActive(job)) return job;
-  if (unfoldedBusy(job)) throw new UnfoldedPrintHttpError(409, "busy", unfoldedPublic(job));
+  if (job.flat_pouch_faces) throw new UnfoldedPrintHttpError(409, "flat_pouch", mockupUnfoldedPrint(job));
+  if (mockupUnfoldedPrint(job).status === "ready" || unfoldedPrintActive(job)) return job;
+  if (unfoldedBusy(job)) throw new UnfoldedPrintHttpError(409, "busy", mockupUnfoldedPrint(job));
   const pendingRecovery = unfoldedSourceRecoveries.get(id);
   if (pendingRecovery) return pendingRecovery;
   const root = mockupJobDir(job.id);
@@ -1222,7 +1220,7 @@ export async function requestUnfoldedPrint(id: string, viewer: Viewer): Promise<
   const sourceSha = sha256RegularFile(join(root, UNFOLDED_SOURCE_NAME), root, UNFOLDED_SOURCE_MAX_BYTES);
   if (sourceSha) return enqueueUnfoldedPrint(job, viewer, root, sourceSha);
   const recovery = recoverUnfoldedSource(job, viewer, root).then((fresh) => {
-    if (unfoldedPrintActive(fresh) || unfoldedPublic(fresh).status === "ready") return fresh;
+    if (unfoldedPrintActive(fresh) || mockupUnfoldedPrint(fresh).status === "ready") return fresh;
     const recoveredSha = sha256RegularFile(join(root, UNFOLDED_SOURCE_NAME), root, UNFOLDED_SOURCE_MAX_BYTES);
     if (!recoveredSha) return failUnfolded(fresh, viewer, "geometry_unverified");
     return enqueueUnfoldedPrint(fresh, viewer, root, recoveredSha);
@@ -1281,6 +1279,7 @@ export async function relightMockupStudio(id: string, viewer: Viewer, studioAdju
     const job = readMockupFromDisk(id);
     if (!job) throw Object.assign(new Error("没有这单打样"),{status:404});
     assertCanManageMockup(job,viewer);
+    assertRenderGenerationProduct(job);
     dropGlbWebpVariant(id);
     const adjustment = canonicalizeStudioAdjustment(studioAdjustment ?? {});
     const inflight = job.render_mutation?.status === "queued" || job.render_mutation?.status === "running";
@@ -1364,6 +1363,12 @@ function isolatedUpgradeReady(): boolean {
 
 function upgradeUnwiredError(): Error {
   return generationError("render_generation_unavailable", "新版出图尚未接线", 412, "等待新版模式实施", "upgrade_unwired");
+}
+
+function assertRenderGenerationProduct(job: MockupJob): void {
+  if (job.flat_pouch_faces) {
+    throw generationError("render_generation_unavailable", "这单只提供片装平面图。", 409, "查看打样单的印刷面", "flat_pouch");
+  }
 }
 
 type FrozenStudioAdjustment = { product_light: number; background_light: number };
@@ -1812,12 +1817,14 @@ export function legacyGenerationReadBusy(job: MockupJob): boolean {
 export function readRenderGenerationHistory(jobId: string, query: {cursor?: string; limit?: number} = {}) {
   const job = readMockupFromDisk(jobId);
   if (!job) throw Object.assign(new Error("没有这单打样"),{status:404});
+  assertRenderGenerationProduct(job);
   return openJobGenerationStore(jobId).listHistory({...query,currentGenerationId:job.current_render_generation_id ?? null});
 }
 
 export function openRenderGenerationFile(jobId: string, generationId: string, key: string) {
   const job = readMockupFromDisk(jobId);
   if (!job) throw Object.assign(new Error("没有这单打样"),{status:404});
+  assertRenderGenerationProduct(job);
   if (generationId.startsWith("legacy-current-")) {
     if (job.current_render_generation_id) throw generationError("render_generation_stale","当前代已变化",409,"刷新详情");
     if (legacyGenerationReadBusy(job)) throw generationError("render_generation_busy","旧图正在更新",409,"等原位出图结束");
@@ -1846,6 +1853,13 @@ function renderGenerationSourceAvailable(job: MockupJob): boolean {
 
 export function renderGenerationView(job: MockupJob, viewer: Viewer, canCreate: boolean) {
   const capability = (reason?: string) => reason ? {allowed:false,reason} : {allowed:true};
+  if (job.flat_pouch_faces) {
+    const disabled = capability("flat_pouch");
+    return {
+      current_render_generation_id: undefined,
+      render_generation_capabilities: { history: disabled, activate: disabled, legacy_relight: disabled, upgrade: disabled },
+    };
+  }
   let permission: string | undefined;
   try { if (!canCreate) throw new Error("read only"); assertCanManageMockup(job,viewer); }
   catch { permission = "permission_denied"; }
@@ -2149,6 +2163,7 @@ function admitRenderGenerationMutation(input: RenderGenerationMutationEnqueueInp
   const job = loadMockup(jobId);
   if (!job) throw Object.assign(new Error("没有这单打样"), { status: 404 });
   assertCanManageMockup(job, input.viewer);
+  assertRenderGenerationProduct(job);
   if (job.status !== "done") {
     throw generationError("render_generation_invalid", "只有已出图的纸盒才能生成新代", 409, "等这单出图完成后再试");
   }
@@ -2250,6 +2265,7 @@ export function activateRenderGeneration(opts: {
   const job = loadMockup(opts.jobId);
   if (!job) throw Object.assign(new Error("没有这单打样"), { status: 404 });
   assertCanManageMockup(job, opts.viewer);
+  assertRenderGenerationProduct(job);
   if (looksLikePath(opts.generationId) || looksLikePath(opts.expectedCurrentGenerationId)) {
     throw generationError("render_generation_invalid", "代际 id 非法", 400, "只使用服务端公开的代际 id");
   }
@@ -3256,26 +3272,99 @@ function finishStructure(id: string, startedAt: string, result: RunPythonResult)
     markMockupFailed(job, publicJobError(failure.error) || "结构识别中断");
     return "continue";
   }
-  const payload = lastJson(result.stdout);
+  finishPreparedStructure(job, lastJson(result.stdout));
+  return "continue";
+}
+
+function flatPouchProductFromPreflight(payload: Record<string, unknown> | null):
+  { faces: FlatPouchFaceCount; product: Record<string, unknown> } | null | undefined {
+  const products = payload?.products;
+  if (!Array.isArray(products)) return undefined;
+  const entries: unknown[] = products;
+  for (const product of entries) {
+    if (!product || typeof product !== "object" || !("flat_pouch_faces" in product)) continue;
+    const faces = product.flat_pouch_faces;
+    return entries.length === 1 && (faces === 1 || faces === 2) ? { faces, product: { ...product } } : null;
+  }
+  return undefined;
+}
+
+function finishPreparedStructure(job: MockupJob, payload: Record<string, unknown> | null): void {
   const nextManifest = preparedManifest(payload);
   if (!isMockupJobFile(job.id, nextManifest)) {
     markMockupFailed(job, "结构识别没有返回可继续的作业清单");
-    return "continue";
+    return;
   }
+  const product = flatPouchProductFromPreflight(payload);
+  if (product === null) {
+    markMockupFailed(job, "结构识别返回了无效的袋片面数");
+    return;
+  }
+  if (product) {
+    const flat = bindFlatPouchPreflight(job, product.faces, product.product);
+    if (!flat || !publishFlatPouch(flat)) {
+      markMockupFailed(job, "片装平面图缺失或损坏，请重试打样");
+      return;
+    }
+    finishFlatPouchPreflight(flat, nextManifest);
+    return;
+  }
+  acceptPreparedManifest(job, nextManifest);
+  job.status = "queued";
+  job.job_status = "queued";
+  delete job.job_finished_at;
+  saveMockup(job);
+  tryStart();
+}
+
+function acceptPreparedManifest(job: MockupJob, nextManifest: string): void {
   job.manifest_path = nextManifest;
   job.structure_status = "ready";
   job.structure_code = undefined;
   job.structure_message = undefined;
-  job.status = "queued";
-  job.job_status = "queued";
   job.job_stage = undefined;
   job.job_stage_label = undefined;
   job.job_eta_s = undefined;
   job.reclaim_count = 0;
+}
+
+function finishFlatPouchPreflight(job: MockupJob, nextManifest: string): void {
+  acceptPreparedManifest(job, nextManifest);
+  if (job.flat_pouch_faces === 1) {
+    markMockupSucceeded(job);
+    return;
+  }
+  job.status = "review_required";
+  job.job_status = "waiting_input";
+  job.structure_status = "review_required";
+  job.structure_code = "structure_face_mapping_incomplete";
+  job.structure_message = "请在两面袋片中选出正面。";
   delete job.job_finished_at;
   saveMockup(job);
   tryStart();
-  return "continue";
+}
+
+export function confirmFlatPouchFront(id: string, face: FlatPouchFace): MockupJob {
+  const job = readMockupFromDisk(id);
+  if (!job) throw Object.assign(new Error("没有这单打样"), { status: 404 });
+  if (job.flat_pouch_faces === 2 && job.status === "done" && job.flat_pouch_front_face) {
+    if (job.flat_pouch_front_face === face) return job;
+    throw Object.assign(new Error("这单的袋片正面已经确认"), { status: 409 });
+  }
+  if (!awaitingFlatPouchFront(job)) {
+    throw Object.assign(new Error("这单当前没有待确认的袋片正面"), { status: 409 });
+  }
+  const faces = flatPouchFaceNames(2).map(name => fileOf(job, `read_${name}`));
+  if (!mockupStructureArtworkPreviewPath(job) || faces.some(file => !verifiedMockupPng(job.id, file?.path))) {
+    throw Object.assign(new Error("袋片预览缺失或损坏，请刷新后重试"), { status: 409 });
+  }
+  job.flat_pouch_front_face = face;
+  job.structure_status = "ready";
+  job.structure_code = undefined;
+  job.structure_message = undefined;
+  job.job_finished_at = nowIso();
+  markMockupSucceeded(job);
+  return job;
 }
 
 async function autoConfirmStructure(id: string, startedAt: string): Promise<void> {
@@ -3572,7 +3661,22 @@ async function compressFreshMockupGlb(id: string, startedAt: string): Promise<vo
   }
 }
 
-function publishRenderedPrintFaces(job: MockupJob): MockupJob["files"] | undefined {
+function publishFlatPouch(job: MockupJob): boolean {
+  try {
+    const files = job.flat_pouch_faces && publishRenderedPrintFaces(job, flatPouchFaceNames(job.flat_pouch_faces));
+    if (!files) throw new Error("没有片装平面图目录");
+    job.files = files;
+    return true;
+  } catch (error) {
+    console.warn(`mockup ${job.id}: problem=flat_pouch_publish cause=${error instanceof Error ? error.message : "unknown"} fix=核对预检产出的印刷图`);
+    return false;
+  }
+}
+
+function publishRenderedPrintFaces(
+  job: MockupJob,
+  faces: ReadonlyArray<(typeof PRINT_FACE_NAMES)[number]> = PRINT_FACE_NAMES,
+): MockupJob["files"] | undefined {
   if (job.structure_engine !== "v2") return;
   const root = mockupJobDir(job.id);
   const assets = join(root, mockupProjectCode(job.id), "assets");
@@ -3583,19 +3687,19 @@ function publishRenderedPrintFaces(job: MockupJob): MockupJob["files"] | undefin
   const staging = mkdtempSync(join(root, ".print-faces-"));
   try {
     let bytes = 0;
-    for (const face of PRINT_FACE_NAMES) {
+    for (const face of faces) {
       const name = `panel_${face}.png`;
       const source = join(assets, name);
       const staged = join(staging, name);
       assertPrintFacePath(job, source);
       const stat = lstatSync(source);
       bytes += stat.size;
-      if (!stat.isFile() || bytes > UNFOLDED_BINARY_MAX_BYTES) throw new Error("切面文件无效或超过六面下载大小上限。");
+      if (!stat.isFile() || bytes > UNFOLDED_BINARY_MAX_BYTES) throw new Error("切面文件无效或超过大小上限。");
       copyFileSync(source, staged);
       assertPng(readFileSync(staged), face);
     }
     mkdirSync(destination, { recursive: true });
-    const files = PRINT_FACE_NAMES.map(face => {
+    const files = faces.map(face => {
       const name = `panel_${face}.png`;
       return { key: `read_${face}`, name, path: join(destination, name) };
     });
@@ -3678,12 +3782,17 @@ function finishMockup(id: string, startedAt: string, result: RunPythonResult): v
       return;
     }
   }
+  markMockupSucceeded(job);
+}
+
+function markMockupSucceeded(job: MockupJob): void {
   job.status = "done";
   job.job_status = "succeeded";
   job.job_error = undefined;
+  job.notify_job_id ??= `${job.id}:mockup:${job.job_started_at}`;
   saveMockup(job);
-  if (files.some(({ key }) => key === "white_a_ground" || key === "white_b_ground")) {
-    setImmediate(() => warmFreshStudioStills(id, job.job_finished_at)).unref();
+  if (job.files.some(({ key }) => key === "white_a_ground" || key === "white_b_ground")) {
+    setImmediate(() => warmFreshStudioStills(job.id, job.job_finished_at)).unref();
   }
   launchNotification(`mockup ${job.id}`, () => fireMockupNotify(job, true));
   tryStart();

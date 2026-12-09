@@ -1,7 +1,49 @@
+import type { Locator } from "@playwright/test";
 import { expect, test, type SyntheticMockup } from "./fixtures";
 
 const ARTWORK =
   "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='90'%3E%3Crect width='160' height='90' fill='%23fff4ee'/%3E%3Ctext x='42' y='48' font-size='12'%3EPRODUCT FRONT%3C/text%3E%3C/svg%3E";
+
+const POUCH_ARTWORK = `data:image/svg+xml,${encodeURIComponent(`
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 260 150">
+  <rect width="260" height="150" fill="#f8f6fb"/>
+  <path d="M18 11H94V31L90 34L94 37V129H18V37L22 34L18 31Z" fill="#ede2f4"/>
+  <path d="M126 11H202V31L198 34L202 37V129H126V37L130 34L126 31Z" fill="#eee8f3"/>
+  <rect x="22" y="17" width="68" height="36" fill="#d7c3e5"/>
+  <text x="28" y="31" fill="#3d234d" font-size="5" font-family="sans-serif">SHINE MAGE</text>
+  <text x="28" y="72" fill="#3d234d" font-size="9" font-weight="bold" font-family="sans-serif">SOOTHE</text>
+  <text x="28" y="83" fill="#3d234d" font-size="9" font-weight="bold" font-family="sans-serif">FACE MASK</text>
+  <text x="28" y="110" fill="#5e4973" font-size="4" font-family="sans-serif">DAILY HYDRATION 30 mL</text>
+  <text x="135" y="27" fill="#3d234d" font-size="5" font-family="sans-serif">INGREDIENTS / HOW TO USE</text>
+  <path d="M135 39H194M135 45H190M135 51H193M135 57H187M135 64H194M135 71H187M135 78H194M135 85H190M135 92H181" stroke="#806c8d" stroke-width="1.4"/>
+  <path d="M170 107V116M173 107V116M175 107V116M180 107V116M182 107V116M186 107V116M189 107V116M191 107V116" stroke="#3d234d" stroke-width="1.1"/>
+</svg>`)}`;
+
+const layerPreview: NonNullable<SyntheticMockup["front_artwork_layers"]> = {
+  page_size_points: [260 * 72 / 25.4, 150 * 72 / 25.4],
+  process_plates: [{
+    name: "哑油",
+    paths: [{
+      closed: false,
+      points: [
+        [80, 269, 80, 269, 80, 269],
+        [215, 269, 215, 269, 215, 269],
+      ],
+    }],
+  }],
+};
+
+async function artworkCenterOffset(viewport: Locator): Promise<number> {
+  return viewport.evaluate((frame) => {
+    const { x, y, width, height } = frame.getBoundingClientRect();
+    const outlines = Array.from(frame.querySelectorAll(".structure-map g > polygon"), (face) => face.getBoundingClientRect());
+    const left = Math.min(...outlines.map((outline) => outline.left));
+    const right = Math.max(...outlines.map((outline) => outline.right));
+    const top = Math.min(...outlines.map((outline) => outline.top));
+    const bottom = Math.max(...outlines.map((outline) => outline.bottom));
+    return Math.max(Math.abs((left + right) / 2 - (x + width / 2)), Math.abs((top + bottom) / 2 - (y + height / 2)));
+  });
+}
 
 function face(
   id: string,
@@ -142,7 +184,7 @@ test("无显式语义时已登录账号可多选本稿候选层并重跑同一�
     "d",
     "M 20 30 L 60 30 L 60 70 L 20 70 L 20 30 Z",
   );
-  const submit = page.getByRole("button", { name: "重新识别完整盒型" });
+  const submit = page.getByRole("button", { name: "重新识别结构" });
   await expect(submit).toBeEnabled();
   await page.getByText("折线", { exact: true }).click();
   await expect(page.locator(`.structure-input-layer-map [data-candidate-id="${creaseId}"].is-selected`)).toHaveCount(1);
@@ -161,6 +203,31 @@ test("无显式语义时已登录账号可多选本稿候选层并重跑同一�
     (call) => call.method === "POST" && call.path === `/api/mockups/${mockup.id}/structure/input`,
   );
   expect(selection?.body).toEqual({ candidate_ids: [cutId, creaseId] });
+});
+
+test("只有工艺板时可预览分层路径，无法提交结构层", async ({ page, syntheticApi }) => {
+  const plateId = "preview-plate-1234567890abcdef";
+  const id = "abababababa2";
+  syntheticApi.mockups.push({
+    id, title: "仅有哑油的合成稿", status: "review_required", job_status: "waiting_input",
+    structure_status: "review_required", structure_code: "structure_semantics_missing", files: [],
+    structure_input: {
+      schema: "packaging-structure-input-candidates/2", image_url: ARTWORK,
+      proposal_layers: [], selected_ids: [], truncated: false,
+      preview_plates: [{ id: plateId, name: "哑油" }],
+      preview: {
+        schema: "illustrator-layer-preview/1", page_size_points: [160, 90],
+        layers: [{ candidate_id: plateId, truncated: false, paths: [{
+          closed: false, points: [[10, 20, 10, 20, 10, 20], [40, 60, 40, 60, 40, 60]],
+        }] }],
+      },
+    },
+  });
+  await page.goto(`/mockup/${id}`);
+  await expect(page.getByText("这份稿没有可选的结构层")).toBeVisible();
+  await page.getByRole("button", { name: "哑油", exact: true }).hover();
+  await expect(page.locator(`[data-candidate-id="${plateId}"] .structure-input-layer-stroke`)).toHaveAttribute("d", "M 10 20 L 40 60");
+  await expect(page.getByRole("button", { name: "重新识别结构" })).toBeDisabled();
 });
 
 test("唯一上刀线时黑盒提交默认结构层，不展示选层", async ({ page, syntheticApi }) => {
@@ -191,11 +258,11 @@ test("唯一上刀线时黑盒提交默认结构层，不展示选层", async ({
   await page.goto(`/mockup/${mockup.id}`);
   await expect(page.getByText("生成中", { exact: true }).first()).toBeVisible();
   await expect(page.getByRole("checkbox")).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "重新识别完整盒型" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "重新识别结构" })).toHaveCount(0);
   const selection = syntheticApi.calls.find(
     (call) => call.method === "POST" && call.path === `/api/mockups/${mockup.id}/structure/input`,
   );
-  expect(selection?.body).toEqual({ candidate_ids: [cutId, printId] });
+  expect(selection?.body).toEqual({ candidate_ids: [cutId] });
 });
 
 test("自动提交失败后露出选层，改勾选不会再自动提交", async ({ page, syntheticApi }) => {
@@ -234,10 +301,12 @@ test("自动提交失败后露出选层，改勾选不会再自动提交", async
 
   await page.goto(`/mockup/${mockup.id}`);
   await expect(page.getByText("合成结构层选择无效")).toBeVisible();
-  await expect(page.getByRole("checkbox")).toHaveCount(2);
-  await expect(page.getByRole("button", { name: "重新识别完整盒型" })).toBeVisible();
+  await expect(page.getByRole("checkbox")).toHaveCount(1);
+  await expect(page.getByRole("checkbox", { name: /印刷/ })).toHaveCount(0);
+  await expect(page.getByText("印刷", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "重新识别结构" })).toBeVisible();
   await expect.poll(() => posts).toBe(1);
-  await page.getByText("印刷", { exact: true }).click();
+  await page.getByRole("checkbox", { name: /上刀线/ }).uncheck();
   await expect.poll(() => posts).toBe(1);
 });
 
@@ -282,7 +351,7 @@ test("已有完整盒型时不因上刀线再自动提交结构层", async ({ pa
   syntheticApi.mockups.push(mockup);
 
   await page.goto(`/mockup/${mockup.id}`);
-  await expect(page.getByText("先看展开图，再选产品正面")).toBeVisible();
+  await expect(page.getByText("请选择需要 3D 打印的正面图", { exact: true })).toBeVisible();
   const selection = syntheticApi.calls.find(
     (call) => call.method === "POST" && call.path === `/api/mockups/${mockup.id}/structure/input`,
   );
@@ -325,7 +394,7 @@ test("没有结构确认权限时唯一上刀线也不自动提交", async ({ pa
 
   await page.goto(`/mockup/${mockup.id}`);
   await expect(page.getByRole("checkbox")).toHaveCount(0);
-  await expect(page.getByText("重新识别完整盒型")).toHaveCount(0);
+  await expect(page.getByText("重新识别结构")).toHaveCount(0);
   await expect(page.getByText("生成失败。稿件里没有可自动识别的刀版。")).toBeVisible();
   const selection = syntheticApi.calls.find(
     (call) => call.method === "POST" && call.path === `/api/mockups/${mockup.id}/structure/input`,
@@ -363,7 +432,7 @@ test("旧单无分层预览仍可多选图层重跑", async ({ page, syntheticAp
   await expect(page.getByText(/这份稿没有分层路径快照/)).toBeVisible();
   await expect(page.getByRole("img", { name: "当前稿件预览" })).toBeVisible();
   await expect(page.getByRole("checkbox", { name: /刀线/ })).toBeChecked();
-  await page.getByRole("button", { name: "重新识别完整盒型" }).click();
+  await page.getByRole("button", { name: "重新识别结构" }).click();
   const selection = syntheticApi.calls.find(
     (call) => call.method === "POST" && call.path === `/api/mockups/${mockup.id}/structure/input`,
   );
@@ -406,7 +475,7 @@ test("截取后的分层预览仍显示安全截取说明", async ({ page, synth
   await expect(page.getByText("预览已安全截取")).toBeVisible();
 });
 
-test("已登录账号只需看展开图、选择正面并生成，朝向由系统决定", async ({ page, syntheticApi }) => {
+test("已登录账号只需看展开图、选择正面并生成，朝向由系统决定", async ({ page, syntheticApi }, testInfo) => {
   await page.setViewportSize({ width: 1366, height: 700 });
   const mockup: SyntheticMockup = {
     id: "abcdef123456",
@@ -450,18 +519,25 @@ test("已登录账号只需看展开图、选择正面并生成，朝向由系�
 
   await expect(page.locator(".sidebar-version")).toHaveText("v0.0.0.0");
   await expect(page.locator(".account-copy > .account-name + .sidebar-version")).toHaveCount(1);
-  await expect(page.getByText("先看展开图，再选产品正面")).toBeVisible();
+  await expect(page.getByText("请选择需要 3D 打印的正面图", { exact: true })).toBeVisible();
   await expect(page.getByText("文字朝向", { exact: true })).toHaveCount(0);
   await expect(page.getByText(/底面 .*高 .*mm/)).toHaveCount(0);
   await expect(page.locator(".structure-map g")).toHaveCount(6);
   await expect(page.locator(".structure-front-choices button")).toHaveCount(4);
+  const viewport = page.getByRole("region", { name: "查看包装展开图" });
+  await expect.poll(() => artworkCenterOffset(viewport)).toBeLessThanOrEqual(2);
 
   const startButton = page.locator(".structure-confirm-actions").getByRole("button", { name: "生成立体图" });
-  await page.locator(".structure-front-choices").getByRole("button", { name: "B 面" }).click();
+  const zoomIn = page.getByRole("button", { name: "放大展开图" });
+  await zoomIn.click();
+  await zoomIn.click();
+  await page.locator('.structure-map g[aria-label="选择 B 面作为产品正面"]').click();
   await expect(page.locator(".structure-front-choices").getByRole("button", { name: "B 面" })).toHaveAttribute("aria-pressed", "true");
   await expect(page.locator('.structure-map g[aria-label="选择 B 面作为产品正面"]')).toHaveAttribute("aria-pressed", "true");
   await expect(startButton).toBeInViewport({ ratio: 1 });
   await startButton.click({ trial: true });
+  await expect(startButton).toBeEnabled();
+  await page.screenshot({ animations: "disabled", path: testInfo.outputPath("花盒放大选正面.png") });
   await page.setViewportSize({ width: 1366, height: 640 });
   await expect(startButton).toBeInViewport({ ratio: 1 });
   await startButton.click({ trial: true });
@@ -478,6 +554,135 @@ test("已登录账号只需看展开图、选择正面并生成，朝向由系�
       quarter_turns: 2,
     },
   });
+});
+
+test("双面片装的图层默认全选，滚轮放大和拖动后可以点图确认正面", async ({ page, syntheticApi }, testInfo) => {
+  await page.setViewportSize({ width: 1366, height: 700 });
+  const mockup: SyntheticMockup = {
+    id: "262626a00002",
+    title: "舒缓面膜 30 mL（合成两面稿）",
+    status: "review_required",
+    job_status: "waiting_input",
+    structure_status: "review_required",
+    structure_code: "structure_face_mapping_incomplete",
+    flat_pouch_faces: 2,
+    files: ["front", "back"].map((face) => ({ key: `read_${face}`, name: `panel_${face}.png` })),
+    flat_pouch_preview: {
+      image_url: POUCH_ARTWORK,
+      page_size_mm: [260, 150],
+      faces: [
+        { id: "front", points_mm: [[18, 11], [94, 11], [94, 31], [90, 34], [94, 37], [94, 129], [18, 129], [18, 37], [22, 34], [18, 31]] },
+        { id: "back", points_mm: [[126, 11], [202, 11], [202, 31], [198, 34], [202, 37], [202, 129], [126, 129], [126, 37], [130, 34], [126, 31]] },
+      ],
+    },
+    front_artwork_layers: layerPreview,
+  };
+  syntheticApi.mockups.push(mockup);
+  await page.route("**/api/auth/me", (route) => route.fulfill({
+    json: {
+      logged_in: true,
+      display_name: "审稿员",
+      open_id: "ou_front_reviewer",
+      role: "reviewer",
+      perms: ["read", "create", "confirm_structure"],
+    },
+  }));
+
+  await page.route(`**/api/mockups/${mockup.id}/files/read_front*`, (route) =>
+    route.fulfill({
+      contentType: "image/svg+xml",
+      body: decodeURIComponent(POUCH_ARTWORK.split(",")[1]).replace('viewBox="0 0 260 150"', 'viewBox="18 11 76 118"'),
+    }));
+  await page.goto(`/mockup/${mockup.id}`);
+  const knife = page.getByRole("checkbox", { name: /刀线/ });
+  const print = page.getByRole("checkbox", { name: /印刷/ });
+  const craft = page.getByRole("checkbox", { name: /工艺/ });
+  await expect(knife).toBeChecked();
+  await expect(print).toBeChecked();
+  await expect(craft).toBeChecked();
+  const artwork = page.locator(".structure-map-artwork");
+  await expect(artwork).toBeVisible();
+  const printLabel = page.getByText("印刷", { exact: true });
+  await printLabel.click();
+  await expect(print).not.toBeChecked();
+  await expect(artwork).toHaveAttribute("data-visible", "false");
+  await printLabel.click();
+  await expect(print).toBeChecked();
+  await expect(artwork).toHaveAttribute("data-visible", "true");
+  const craftLabel = page.getByText("工艺", { exact: true });
+  await craftLabel.click();
+  await expect(craft).not.toBeChecked();
+  await expect(page.locator('.structure-map-process path[data-plate="哑油"]')).toHaveCount(0);
+  await craftLabel.click();
+  await expect(craft).toBeChecked();
+  await expect(page.locator('.structure-map-process path[data-plate="哑油"]')).toHaveCount(1);
+  const knifeLabel = page.getByText("刀线", { exact: true });
+  await knifeLabel.click();
+  await expect(knife).not.toBeChecked();
+  await expect(page.locator(".structure-map")).toHaveAttribute("data-show-knife", "false");
+  await knifeLabel.click();
+  await expect(knife).toBeChecked();
+
+  const confirm = page.getByRole("button", { name: "确认正面", exact: true });
+  await expect(confirm).toBeDisabled();
+  const front = page.locator('.structure-map [aria-label="选择第 1 面作为正面"]');
+  const toolbar = page.getByRole("group", { name: "展开图缩放" });
+  const zoom = toolbar.getByRole("status");
+  const viewport = page.getByRole("region", { name: "查看包装展开图" });
+  const zoomOut = toolbar.getByRole("button", { name: "缩小展开图" });
+  const fitWhole = toolbar.getByRole("button", { name: "整图" });
+  await expect(zoom).toHaveText("100%");
+  await expect.poll(() => artworkCenterOffset(viewport)).toBeLessThanOrEqual(2);
+  await zoomOut.click();
+  await expect.poll(async () => Number.parseInt(await zoom.innerText(), 10)).toBeLessThan(100);
+  await expect.poll(() => artworkCenterOffset(viewport)).toBeLessThanOrEqual(2);
+  await fitWhole.click();
+  await viewport.hover();
+  await page.mouse.wheel(0, 450);
+  await expect(zoom).toHaveText("50%");
+  await expect(zoomOut).toBeDisabled();
+  await expect.poll(() => artworkCenterOffset(viewport)).toBeLessThanOrEqual(2);
+  const fitWidth = toolbar.getByRole("button", { name: "适宽" });
+  await fitWidth.click();
+  await expect(fitWidth).toHaveAttribute("aria-pressed", "true");
+  await fitWhole.click();
+  await expect(zoom).toHaveText("100%");
+  await front.hover();
+  await page.mouse.wheel(0, -180);
+  await expect.poll(async () => Number.parseInt(await zoom.innerText(), 10)).toBeGreaterThan(100);
+  await expect.poll(async () => Number.parseInt(await zoom.innerText(), 10)).toBeLessThanOrEqual(160);
+
+  const beforeDrag = await front.boundingBox();
+  if (!beforeDrag) throw new Error("正面未出现在画布中");
+  const x = beforeDrag.x + beforeDrag.width / 2;
+  const y = beforeDrag.y + beforeDrag.height / 2;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x, y + 32, { steps: 5 });
+  await page.mouse.up();
+  await expect.poll(async () => {
+    const afterDrag = await front.boundingBox();
+    return Math.abs((afterDrag?.y ?? beforeDrag.y) - beforeDrag.y);
+  }).toBeGreaterThan(5);
+  await expect(front).toHaveAttribute("aria-pressed", "false");
+  await expect(confirm).toBeDisabled();
+  await front.click();
+  await expect(front).toHaveAttribute("aria-pressed", "true");
+  await expect(confirm).toBeInViewport({ ratio: 1 });
+  await confirm.click({ trial: true });
+  await expect(confirm).toBeEnabled();
+  await page.screenshot({ animations: "disabled", path: testInfo.outputPath("片装放大选正面.png") });
+
+  await page.setViewportSize({ width: 960, height: 540 });
+  await confirm.scrollIntoViewIfNeeded();
+  await expect(confirm).toBeEnabled();
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
+  await confirm.click();
+  await expect(page.getByRole("region", { name: "片装平面图", exact: true })).toBeVisible();
+  await expect(page.getByRole("tab", { name: "正面", exact: true })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("img", { name: "正面印刷面" })).toBeVisible();
+  expect(syntheticApi.calls.find((call) => call.method === "POST" && call.path.endsWith("/structure"))?.body)
+    .toEqual({ flat_face: "front" });
 });
 
 test("结构确认失败留在原位给出可重试原因，不产生未处理 Promise", async ({ page, syntheticApi }) => {
@@ -767,7 +972,7 @@ test("审稿员可以选择正面并生成立体图", async ({ page, syntheticAp
 
   await page.goto(`/mockup/${mockup.id}`);
 
-  await expect(page.getByText("确认左侧是这次要生成的包装，点击印有品名和主视觉的一面。")).toBeVisible();
+  await expect(page.getByText("请选择需要 3D 打印的正面图", { exact: true })).toBeVisible();
   await expect(page.locator(".structure-map")).toBeVisible();
   const frontA = page.locator(".structure-front-choices").getByRole("button", { name: "A 面" });
   await expect(frontA).toBeEnabled();

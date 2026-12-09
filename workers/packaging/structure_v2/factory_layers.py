@@ -4,13 +4,15 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 FACTORY_KNIFE_LAYER_NAMES = ("刀版", "刀线")
 PROCESS_PLATE_MARKERS = ("击凹", "激凹", "击凸", "哑油", "垫白", "丝印", "注塑", "漏银", "烫")
 NEVER_DEFAULT_PROPOSAL_MARKERS = ("印刷", "表", "标注", "码")
 CATEGORY_UNSUPPORTED_MARKERS = ("内包", "标贴")
 POUCH_MARKER = "膜袋"
+FlatPouchHint = Literal["single_or_pair", "pair"]
+CARTON_TITLE_MARKERS = ("花盒", "纸盒", "盒装", "外盒", "彩盒", "折盒", "套盒")
 FLATTENED_LAYER_NAME = re.compile(r"^图层\s*\d+$")
 
 
@@ -22,6 +24,10 @@ def is_process_plate_layer_name(name: str) -> bool:
     return any(marker in name for marker in PROCESS_PLATE_MARKERS)
 
 
+def is_print_or_process_plate_layer_name(name: str) -> bool:
+    return "印刷" in name or is_process_plate_layer_name(name)
+
+
 def is_never_default_proposal_layer_name(name: str) -> bool:
     return any(marker in name for marker in NEVER_DEFAULT_PROPOSAL_MARKERS)
 
@@ -29,6 +35,7 @@ def is_never_default_proposal_layer_name(name: str) -> bool:
 def is_print_fallback_eligible_layer_name(name: str) -> bool:
     return bool(name) and not (
         is_factory_knife_layer_name(name)
+        or name == "上刀线"
         or is_process_plate_layer_name(name)
         or is_never_default_proposal_layer_name(name)
     )
@@ -130,6 +137,26 @@ def pouch_marker_hint(
         ]
     )
     return POUCH_MARKER in haystack
+
+
+def flat_pouch_hint(
+    source: Path,
+    layers: Any,
+    product: Mapping[str, Any],
+) -> FlatPouchHint | None:
+    title = " ".join([
+        source.stem,
+        str(product.get("source_filename") or ""),
+        str(product.get("display_name") or ""),
+        str(product.get("title") or ""),
+    ])
+    if any(marker in title for marker in CARTON_TITLE_MARKERS):
+        return None
+    if POUCH_MARKER in title or any(POUCH_MARKER in name for name in _layer_names(layers)):
+        return "single_or_pair"
+    if "面膜" in title:
+        return "single_or_pair" if "片装" in title or "单片" in title else "pair"
+    return None
 
 
 def print_layer_failure_message(layers: Any) -> str:

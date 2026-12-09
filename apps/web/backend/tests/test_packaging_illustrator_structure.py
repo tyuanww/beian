@@ -1325,17 +1325,29 @@ def test_explicit_semantics_suppress_inapplicable_layer_candidates():
         "result.proposal_layer_candidates_truncated = false;"
         in source[suppression:chosen_records]
     )
-    assert "result.preview_plate_candidates = [];" in source[suppression:chosen_records]
-    assert (
-        "result.preview_plate_candidates_truncated = false;"
-        in source[suppression:chosen_records]
-    )
+    assert "result.preview_plate_candidates = [];" not in source[suppression:chosen_records]
+
+
+def test_unique_upper_knife_is_chosen_before_any_admin_page_is_open():
+    source = EXPORTER.read_text(encoding="utf-8")
+    start = source.index("function uniqueFactoryKnifeLayerName")
+    end = source.index("function uniquePrintFallbackLayerName", start)
+    program = source[start:end] + r"""
+process.stdout.write(JSON.stringify([
+    uniqueFactoryKnifeLayerName(["印刷", "上刀线"]),
+    uniqueFactoryKnifeLayerName(["印刷", "上刀线", "上刀线"]),
+    uniqueFactoryKnifeLayerName(["印刷", "刀版"]),
+    uniqueFactoryKnifeLayerName(["印刷", "刀线", "上刀线"])
+]));
+"""
+    run = subprocess.run(["node", "-e", program], check=True, capture_output=True, text=True)
+    assert json.loads(run.stdout) == ["上刀线", None, "刀版", "刀线"]
 
 
 def test_preview_plates_use_a_second_pass_and_separate_budget():
     source = EXPORTER.read_text(encoding="utf-8")
     first_loop = source.index("var remainderItems = [];")
-    plate_pass = source.index("if (explicitRecords.length === 0)")
+    plate_pass = source.index("for (var plateIndex = 0;")
     suppression = source.index("if (explicitRecords.length > 0)")
     plate_body = source[plate_pass:suppression]
     assert first_loop < plate_pass < suppression
@@ -1431,7 +1443,7 @@ process.stdout.write(JSON.stringify({mixed: mixed, explicit: explicit}));
     }
     assert payload["explicit"] == {
         "names": [],
-        "plateNames": [],
+        "plateNames": ["烫雅银"],
         "knifePaths": 0,
         "knifeTruncated": False,
         "plateTruncated": False,
@@ -2217,7 +2229,8 @@ process.stdout.write(JSON.stringify(Object.fromEntries(variants.map(name => [nam
     legacy = outputs["legacy"]
     result = mixed["result.json"]
     assert result["semantic_edge_count"] == 0
-    assert [entry["name"] for entry in result["preview_plate_candidates"]] == ["激凹"]
+    assert [entry["name"] for entry in result["preview_plate_candidates"]] == ["激凹", "印刷"]
+    assert all(entry["name"] != "印刷" for entry in result["proposal_layer_candidates"])
     assert {key: result.pop(key) for key in ("mixed_structure_json", "mixed_print_pdf")} == {
         "mixed_structure_json": "mixed.json",
         "mixed_print_pdf": "mixed.pdf",
@@ -3004,6 +3017,27 @@ def test_structure_input_candidates_publish_view_only_preview_plates():
         {"preview_plate_candidates": [{"name": "烫雅银"}]},
         source_hash,
     ) is None
+
+
+def test_front_preview_can_export_process_plate_without_any_structural_candidates():
+    pipeline = load_pipeline()
+    payload = pipeline.structure_input_candidates({
+        "proposal_layer_candidates": [],
+        "page_size_points": [200, 100],
+        "preview_plate_candidates": [{
+            "name": "哑油",
+            "preview_paths": [{
+                "closed": False,
+                "points": [[10, 20, 10, 20, 10, 20], [30, 20, 30, 20, 30, 20]],
+            }],
+        }],
+    }, "a" * 64, allow_plate_only=True)
+    assert payload["proposal_layers"] == []
+    plate, = payload["preview_plates"]
+    assert plate["name"] == "哑油"
+    layer, = payload["preview"]["layers"]
+    assert layer["candidate_id"] == plate["id"]
+    assert layer["paths"][0]["points"][1][:2] == [30.0, 20.0]
 
 
 def test_structure_input_candidates_surface_preview_plate_truncation():

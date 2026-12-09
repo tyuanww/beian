@@ -16,7 +16,7 @@ import {
   statSync,
   unlinkSync,
 } from "node:fs";
-import { basename, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { DATA_DIR, PACKAGING } from "./config.js";
@@ -25,7 +25,7 @@ import { forgetHistory, noteHistoryMockup } from "./historyIndex.js";
 import { canAccessOwner, isTid, replaceFile, type Viewer } from "./tasks.js";
 import { atomicReplaceJobJson } from "./mockupAtomicWrite.js";
 import { collapseHomeUser, guardErrorFields } from "./pathRedact.js";
-import { isRenderGenerationOutputKey, type RenderActivationFact } from "./renderGenerations.js";
+import { assertPng, isRenderGenerationOutputKey, type RenderActivationFact } from "./renderGenerations.js";
 import {
   PRINT_FACE_NAMES,
   UNFOLDED_PRINT_NAME,
@@ -80,6 +80,8 @@ export type MockupJob = {
   notify_sent?: boolean;
   reclaim_count?: number;
   raster_png?: string;
+  flat_pouch_faces?: FlatPouchFaceCount;
+  flat_pouch_front_face?: FlatPouchFace;
   structure_engine?: "v2";
   structure_status?: "analyzing" | "review_required" | "unsupported" | "ready";
   structure_code?: string;
@@ -121,6 +123,13 @@ export type MockupJob = {
   /** Current-pointer commit and this bounded audit fact are one atomic replacement. Never public. */
   render_last_activation?: RenderActivationFact;
 };
+
+export type FlatPouchFaceCount = 1 | 2;
+export type FlatPouchFace = "front" | "back";
+
+export function flatPouchFaceNames(count: FlatPouchFaceCount): readonly FlatPouchFace[] {
+  return count === 1 ? ["front"] : ["front", "back"];
+}
 
 export type PublicRenderMutationSummary = {
   id: string;
@@ -248,6 +257,10 @@ const MAX_STRUCTURE_INPUT_PREVIEW_PATHS_PER_LAYER = 512;
 const MAX_STRUCTURE_INPUT_PREVIEW_POINTS_PER_PATH = 256;
 const MAX_STRUCTURE_INPUT_PREVIEW_RAW_LAYERS = MAX_STRUCTURE_INPUT_CANDIDATES * 2;
 const MAX_STRUCTURE_RESOLUTION_BYTES = 25 * 1024 * 1024;
+// A tessellated outline can use the resolver's full 20,000-edge linework budget.
+const MAX_FLAT_POUCH_POINTS = 20_001;
+const STRUCTURE_PAGE_TOLERANCE_MM = 0.25;
+const PROCESS_PLATE_MARKERS = ["击凹", "激凹", "击凸", "哑油", "垫白", "丝印", "注塑", "漏银", "烫"];
 const MIN_ASSEMBLY_MEMBER_RATIO = 0.45;
 const MAX_ASSEMBLY_MEMBER_RATIO = 0.55;
 const MIN_ASSEMBLY_UNION_RATIO = 0.94;
@@ -597,7 +610,8 @@ function publicMockupSummaryFields(job: MockupJob, view: MockupErrorView = {}) {
     created_at: job.created_at,
     // 生成人只认 created_by；缺失时返回 null，不回落到账号 id。
     owner: job.created_by || null,
-    files: (job.files || []).map((f) => publicMockupFile(job, f)),
+    files: listedMockupFiles(job),
+    flat_pouch_faces: job.flat_pouch_faces,
     job_kind: job.job_kind || "mockup",
     job_status: job.job_status,
     job_stage: job.job_stage,
@@ -627,6 +641,12 @@ export type PublicMockupView = MockupErrorView & {
 
 export function publicMockup(job: MockupJob, view: PublicMockupView = {}) {
   const resolution = readStructureResolution(job);
+  const structurePreview = job.flat_pouch_faces ? undefined : structurePreviewFromResolution(job, resolution);
+  const flatPreview = awaitingFlatPouchFront(job) ? verifiedFlatPouchPreview(job, resolution) : undefined;
+  const cartonPage = structurePreview?.net_proposals.length && structurePreview.image_url
+    ? structurePreview.page_size_mm
+    : undefined;
+  const artworkPage = flatPreview?.page_size_mm ?? cartonPage;
   const artworkPreview = job.status === "done" && mockupStructureArtworkPreviewPath(job);
   return {
     ...publicMockupSummaryFields(job, view),
@@ -635,21 +655,21 @@ export function publicMockup(job: MockupJob, view: PublicMockupView = {}) {
     print_faces_repair: job.print_faces_request ? { status: job.print_faces_request.status, error: job.print_faces_request.error } : undefined,
     print_faces_repaired_by: job.print_faces_repaired_by,
     print_faces_repaired_at: job.print_faces_repaired_at,
-    unfolded_print: projectUnfoldedPrint({
-      request: job.unfolded_print_request,
-      asset: job.unfolded_print_asset,
-      generationId: job.current_render_generation_id || "",
-      sourceSha256: sha256RegularFile(join(mockupRoot(false), job.id, UNFOLDED_SOURCE_NAME), join(mockupRoot(false), job.id), UNFOLDED_SOURCE_MAX_BYTES),
-      pdfReady: pdfHeaderRegularFile(join(mockupRoot(false), job.id, "assets", UNFOLDED_PRINT_NAME), join(mockupRoot(false), job.id)),
-      legacyGeometryRetry: legacyUnfoldedGeometryRetry(job),
-    }),
+    unfolded_print: mockupUnfoldedPrint(job, true),
     ...(artworkPreview ? { unfolded_artwork_preview_url: `/api/mockups/${job.id}/structure-preview` } : {}),
-    print_faces_zip: projectPrintFacesZip(readyPrintFaceCount(job.id)),
+    print_faces_zip: projectPrintFacesZip(job.flat_pouch_faces ? 0 : readyPrintFaceCount(job.id)),
     can_relight_studio: canRelightStudio(job),
     studio_relit_by: job.studio_relit_by,
     studio_relit_at: job.studio_relit_at,
-    structure_preview: structurePreviewFromResolution(job, resolution),
-    structure_input: view.structureDesk === false
+    flat_pouch_front_face: job.flat_pouch_faces === 2 ? job.flat_pouch_front_face : undefined,
+    flat_pouch_preview: flatPreview && {
+      image_url: `/api/mockups/${job.id}/structure-preview`,
+      page_size_mm: flatPreview.page_size_mm,
+      faces: flatPreview.faces,
+    },
+    front_artwork_layers: artworkPage && frontArtworkLayers(job, resolution, artworkPage, flatPreview?.sourceHash),
+    structure_preview: structurePreview,
+    structure_input: job.flat_pouch_faces || view.structureDesk === false
       ? undefined
       : publicStructureInput(job, resolution),
   };
@@ -694,6 +714,7 @@ export function stampAutoConfirmed(job: MockupJob, anchor: StructureAnchorDecisi
 
 type StructureResolution = {
   status?: unknown;
+  flat_pouch?: unknown;
   topology?: { face_proposal?: unknown[]; net_proposals?: unknown[] };
   structure?: {
     structure_hash?: unknown;
@@ -705,11 +726,12 @@ type StructureResolution = {
 };
 
 function readStructureResolution(job: MockupJob, path = job.structure_resolution_path): StructureResolution | undefined {
-  if (!path || !existsSync(path) || !underJobDir(job.id, path)) return undefined;
+  const contained = mockupContainedRegularPath(job.id, path);
+  if (!contained) return undefined;
   try {
-    const stat = statSync(path);
+    const stat = statSync(contained);
     if (!stat.isFile() || stat.size > MAX_STRUCTURE_RESOLUTION_BYTES) return undefined;
-    const contents = readFileSync(path);
+    const contents = readFileSync(contained);
     if (contents.byteLength > MAX_STRUCTURE_RESOLUTION_BYTES) return undefined;
     const resolution = JSON.parse(contents.toString("utf8"));
     return resolution && typeof resolution === "object" && !Array.isArray(resolution)
@@ -735,6 +757,140 @@ function legacyUnfoldedGeometryRetry(job: MockupJob): boolean {
 
 function canonicalSourceHash(value: unknown): string | null {
   return typeof value === "string" && /^[0-9a-f]{64}$/.test(value) ? value : null;
+}
+
+function currentStructureSourceHash(job: MockupJob, resolution: StructureResolution | undefined): string | undefined {
+  const expected = canonicalSourceHash(job.structure_source_sha256);
+  if (!expected || resolution?.structure?.source?.sha256 !== expected) return undefined;
+  const source = mockupContainedRegularPath(job.id, job.source_path);
+  if (!source) return undefined;
+  try {
+    const root = realpathSync(mockupJobDir(job.id));
+    return sha256RegularFile(source, root, UNFOLDED_BINARY_MAX_BYTES) === expected ? expected : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function awaitingFlatPouchFront(job: MockupJob): boolean {
+  return job.flat_pouch_faces === 2
+    && job.status === "review_required"
+    && job.job_status === "waiting_input"
+    && job.structure_status === "review_required"
+    && job.structure_code === "structure_face_mapping_incomplete"
+    && job.flat_pouch_front_face === undefined;
+}
+
+function flatPouchOutline(raw: unknown, pageSize: [number, number]): Array<[number, number]> | undefined {
+  const points = finitePointPairs(raw, MAX_FLAT_POUCH_POINTS);
+  if (!points || points.length < 4) return undefined;
+  const [x, y] = points[0];
+  const [endX, endY] = points[points.length - 1];
+  if (x !== endX || y !== endY) return undefined;
+  const epsilon = STRUCTURE_PAGE_TOLERANCE_MM;
+  if (points.some(([px, py]) => px < -epsilon || px > pageSize[0] + epsilon
+    || py < -epsilon || py > pageSize[1] + epsilon)) return undefined;
+  let doubleArea = 0;
+  for (let i = 1; i < points.length; i++) {
+    const [leftX, leftY] = points[i - 1];
+    const [rightX, rightY] = points[i];
+    doubleArea += (leftX - x) * (rightY - y) - (rightX - x) * (leftY - y);
+  }
+  return Math.abs(doubleArea) > 1e-6 ? points : undefined;
+}
+
+function flatPouchGeometry(job: MockupJob, resolution: StructureResolution | undefined) {
+  const faceCount = job.flat_pouch_faces;
+  const size = finiteNumbers(resolution?.structure?.source?.page_size, 2);
+  const rawFaces = resolution?.flat_pouch;
+  if (!faceCount || resolution?.status !== "ready" || !size
+    || size.some(value => value <= 0 || value > 1_000_000)
+    || !Array.isArray(rawFaces) || rawFaces.length !== faceCount) return undefined;
+  const pageSize: [number, number] = [size[0], size[1]];
+  const faces: Array<{ id: FlatPouchFace; points_mm: Array<[number, number]> }> = [];
+  for (const [i, id] of flatPouchFaceNames(faceCount).entries()) {
+    const points = flatPouchOutline(rawFaces[i], pageSize);
+    if (!points) return undefined;
+    faces.push({ id, points_mm: points });
+  }
+  const sourceHash = currentStructureSourceHash(job, resolution);
+  if (!sourceHash) return undefined;
+  return { page_size_mm: pageSize, faces, sourceHash };
+}
+
+// Validate complete chunk framing and checksums, including on reread after publication.
+export function verifiedMockupPng(jobId: string, path: string | undefined) {
+  const contained = mockupContainedRegularPath(jobId, path);
+  if (!contained) return undefined;
+  try {
+    if (statSync(contained).size > UNFOLDED_BINARY_MAX_BYTES) return undefined;
+    const png = readFileSync(contained);
+    if (png.length > UNFOLDED_BINARY_MAX_BYTES) return undefined;
+    assertPng(png, "structure-preview");
+    return { path: contained, width: png.readUInt32BE(16), height: png.readUInt32BE(20) };
+  } catch {
+    return undefined;
+  }
+}
+
+function verifiedFlatPouchPreview(job: MockupJob, resolution = readStructureResolution(job)) {
+  const geometry = flatPouchGeometry(job, resolution);
+  if (!geometry) return undefined;
+  const imagePath = verifiedArtworkImagePath(job, geometry.page_size_mm);
+  return imagePath ? { ...geometry, imagePath } : undefined;
+}
+
+function verifiedArtworkImagePath(job: MockupJob, pageSize: [number, number]): string | undefined {
+  const image = verifiedMockupPng(job.id, job.structure_artwork_preview_path);
+  if (!image) return undefined;
+  const [w, h] = pageSize;
+  const expectedWidth = w / h * image.height;
+  const tolerance = 1 + w / h + STRUCTURE_PAGE_TOLERANCE_MM * image.height / h;
+  return Math.abs(image.width - expectedWidth) <= tolerance ? image.path : undefined;
+}
+
+export function bindFlatPouchPreflight(job: MockupJob, faces: FlatPouchFaceCount, product: Record<string, unknown>): MockupJob | undefined {
+  const resolutionPath = mockupContainedRegularPath(job.id, product.structure_resolution_path);
+  const artworkPath = mockupContainedRegularPath(job.id, product.normalized_print_pdf);
+  const sourceHash = canonicalSourceHash(product.structure_source_sha256);
+  if (!resolutionPath || !artworkPath || !sourceHash || !pdfHeaderRegularFile(artworkPath, dirname(artworkPath))) return undefined;
+  const next: MockupJob = {
+    ...job,
+    flat_pouch_faces: faces,
+    structure_resolution_path: resolutionPath,
+    structure_artwork_path: artworkPath,
+    structure_artwork_preview_path: mockupContainedRegularPath(job.id, product.structure_artwork_preview_path),
+    structure_source_sha256: sourceHash,
+  };
+  const verified = faces === 2
+    ? verifiedFlatPouchPreview(next)
+    : flatPouchGeometry(next, readStructureResolution(next));
+  return verified ? next : undefined;
+}
+
+function frontArtworkLayers(
+  job: MockupJob,
+  resolution: StructureResolution | undefined,
+  pageSize: [number, number],
+  verifiedSourceHash?: string,
+) {
+  if (!resolution?.input_candidates) return undefined;
+  const sourceHash = verifiedSourceHash ?? currentStructureSourceHash(job, resolution);
+  if (!sourceHash) return undefined;
+  const candidates = normalizeStructureInputCandidates(resolution.input_candidates, sourceHash, true);
+  const preview = candidates?.preview;
+  const plates = candidates?.preview_plates;
+  if (!preview || !plates || preview.page_size_points.some((points, i) =>
+    Math.abs(points * 25.4 / 72 - pageSize[i]) > STRUCTURE_PAGE_TOLERANCE_MM)) return undefined;
+  if (!verifiedSourceHash && !verifiedArtworkImagePath(job, pageSize)) return undefined;
+  const names = new Map(plates
+    .filter(plate => !plate.name.includes("印刷") && PROCESS_PLATE_MARKERS.some(marker => plate.name.includes(marker)))
+    .map(plate => [plate.id, plate.name.trim()]));
+  const processPlates = preview.layers.flatMap(layer => {
+    const name = names.get(layer.candidate_id);
+    return name && !layer.truncated ? [{ name, paths: layer.paths }] : [];
+  });
+  return processPlates.length ? { page_size_points: preview.page_size_points, process_plates: processPlates } : undefined;
 }
 
 function normalizeStructureInputPreview(
@@ -819,6 +975,7 @@ function normalizeStructureInputPreview(
 function normalizeStructureInputCandidates(
   value: unknown,
   expectedSourceHash: string,
+  allowPlateOnly = false,
 ): StructureInputCandidates | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const input = value as Record<string, unknown>;
@@ -829,7 +986,7 @@ function normalizeStructureInputCandidates(
     || !sourceHash
     || sourceHash !== expectedSourceHash
     || !Array.isArray(rawLayers)
-    || rawLayers.length < 1
+    || (!allowPlateOnly && rawLayers.length < 1)
     || rawLayers.length > MAX_STRUCTURE_INPUT_CANDIDATES
     || typeof input.truncated !== "boolean"
   ) return undefined;
@@ -862,6 +1019,7 @@ function normalizeStructureInputCandidates(
     layers.push({ id, name, stroke_only_path_count: count });
   }
   const plates = normalizePreviewPlates(input.preview_plates, sourceHash, ids, displayNames);
+  if (!layers.length && !plates.length) return undefined;
   const previewIds = new Set([...ids, ...plates.map((plate) => plate.id)]);
   const preview = normalizeStructureInputPreview(input.preview, previewIds);
   return {
@@ -914,13 +1072,14 @@ function normalizePreviewPlates(
 function loadStructureInputCandidates(
   job: MockupJob,
   resolution: StructureResolution | undefined,
+  allowPlateOnly = false,
 ): StructureInputCandidates | undefined {
   const expectedSourceHash = canonicalSourceHash(job.structure_source_sha256);
   if (!expectedSourceHash) return undefined;
-  const stored = normalizeStructureInputCandidates(job.structure_input_candidates, expectedSourceHash);
+  const stored = normalizeStructureInputCandidates(job.structure_input_candidates, expectedSourceHash, allowPlateOnly);
   if (stored) return stored;
   if (canonicalSourceHash(resolution?.structure?.source?.sha256) !== expectedSourceHash) return undefined;
-  return normalizeStructureInputCandidates(resolution?.input_candidates, expectedSourceHash);
+  return normalizeStructureInputCandidates(resolution?.input_candidates, expectedSourceHash, allowPlateOnly);
 }
 
 function publicStructureInput(job: MockupJob, resolution: StructureResolution | undefined): {
@@ -933,7 +1092,7 @@ function publicStructureInput(job: MockupJob, resolution: StructureResolution | 
   preview?: StructureInputPreview;
 } | undefined {
   if (job.structure_status !== "review_required") return undefined;
-  const candidates = loadStructureInputCandidates(job, resolution);
+  const candidates = loadStructureInputCandidates(job, resolution, true);
   if (!candidates) return undefined;
   const candidateIds = new Set(candidates.proposal_layers.map((candidate) => candidate.id));
   const selected = new Set(
@@ -961,7 +1120,7 @@ export function prepareStructureInputSelection(
   job: MockupJob,
   candidateIds: unknown,
 ): { job: MockupJob; changed: boolean } {
-  if (job.structure_status !== "review_required" || job.job_status !== "waiting_input") {
+  if (job.flat_pouch_faces || job.structure_status !== "review_required" || job.job_status !== "waiting_input") {
     throw Object.assign(new Error("这单当前没有待选择的包装结构层"), { status: 409 });
   }
   if (
@@ -979,7 +1138,7 @@ export function prepareStructureInputSelection(
   }
   const requested = new Set(candidateIds as string[]);
   const selected = candidates.proposal_layers.filter((candidate) => requested.has(candidate.id));
-  if (selected.length !== requested.size) {
+  if (selected.length !== requested.size || selected.some(({ name }) => /印刷|激凹|击凹|击凸|哑油|垫白|丝印|注塑|漏银|烫/.test(name))) {
     throw Object.assign(new Error("结构层候选已变化，请刷新后重新选择"), { status: 400 });
   }
   const normalizedIds = selected.map((candidate) => candidate.id);
@@ -1077,8 +1236,8 @@ function finiteNumbers(value: unknown, count: number): number[] | null {
   return numbers;
 }
 
-function finitePointPairs(value: unknown): Array<[number, number]> | undefined {
-  if (!Array.isArray(value) || value.length < 3 || value.length > 128) return undefined;
+function finitePointPairs(value: unknown, maxPoints = 128): Array<[number, number]> | undefined {
+  if (!Array.isArray(value) || value.length < 3 || value.length > maxPoints) return undefined;
   const points: Array<[number, number]> = [];
   for (const raw of value) {
     const point = finiteNumbers(raw, 2);
@@ -1550,7 +1709,7 @@ export type PrintFaceRepairSource = {
 };
 
 export function printFaceRepairSource(job: MockupJob): PrintFaceRepairSource | null {
-  if (job.structure_engine !== "v2") return null;
+  if (job.structure_engine !== "v2" || job.flat_pouch_faces) return null;
   const artwork = job.structure_artwork_path;
   const resolved = job.structure_resolution_path;
   if (!isMockupJobFile(job.id, artwork) || !isMockupJobFile(job.id, resolved)) return null;
@@ -1710,7 +1869,7 @@ export function printFacesPublicationMarker(id: string): string {
 }
 
 function canRelightStudio(job: MockupJob): boolean {
-  if (isGenerationManagedMockup(job)) return false;
+  if (job.flat_pouch_faces || isGenerationManagedMockup(job)) return false;
   const mutationStatus = job.render_mutation?.status;
   if (mutationStatus === "queued" || mutationStatus === "running") return false;
   return job.status === "done" && relightStudioSource(job) !== null;
@@ -1812,13 +1971,15 @@ function underJobDir(jobId: string, p: string): boolean {
   }
 }
 
-function liveReadPanelFiles(jobId: string): MockupJob["files"] {
-  if (existsSync(printFacesPublicationMarker(jobId))) return [];
+function liveReadPanelFiles(job: MockupJob): MockupJob["files"] {
+  if (existsSync(printFacesPublicationMarker(job.id))) return [];
+  const flatFaces = job.flat_pouch_faces;
+  const faces = flatFaces ? flatPouchFaceNames(flatFaces) : ["front", "back", "right", "left", "top", "bottom"];
   const files: MockupJob["files"] = [];
-  for (const face of ["front", "back", "right", "left", "top", "bottom"] as const) {
+  for (const face of faces) {
     const name = `panel_${face}.png`;
-    const path = join(mockupRoot(false), jobId, "assets", name);
-    if (existsSync(path) && underJobDir(jobId, path)) {
+    const path = join(mockupRoot(false), job.id, "assets", name);
+    if (flatFaces ? mockupContainedRegularPath(job.id, path) : existsSync(path) && underJobDir(job.id, path)) {
       files.push({ key: `read_${face}`, path, name });
     }
   }
@@ -1853,7 +2014,17 @@ function publicMockupFile(job: MockupJob, file: { key: string; name: string; pat
   return out;
 }
 
+function listedMockupFiles(job: MockupJob): PublicMockupFile[] {
+  const flatFaces = job.flat_pouch_faces;
+  const files = job.files || [];
+  const keys = flatFaces ? flatPouchFaceNames(flatFaces).map((face) => `read_${face}`) : undefined;
+  const listed = keys ? files.filter((file) => keys.includes(file.key)) : files;
+  return listed.map((file) => publicMockupFile(job, file));
+}
+
 function visibleMockupFiles(job: MockupJob): PublicMockupFile[] {
+  const livePanels = liveReadPanelFiles(job);
+  if (job.flat_pouch_faces) return livePanels.map((file) => publicMockupFile(job, file));
   const byKey = new Map<string, PublicMockupFile>();
   const publishingFaces = existsSync(printFacesPublicationMarker(job.id));
   for (const file of job.files || []) {
@@ -1861,7 +2032,7 @@ function visibleMockupFiles(job: MockupJob): PublicMockupFile[] {
     if (publishingFaces && file.key.startsWith("read_")) continue;
     byKey.set(file.key, publicMockupFile(job, file));
   }
-  for (const file of liveReadPanelFiles(job.id)) {
+  for (const file of livePanels) {
     if (!byKey.has(file.key)) byKey.set(file.key, { key: file.key, name: file.name });
   }
   return [...byKey.values()];
@@ -1871,8 +2042,8 @@ export function isMockupJobFile(jobId: string, path: string | null | undefined):
   return Boolean(path && existsSync(path) && underJobDir(jobId, path));
 }
 
-export function mockupContainedRegularPath(id: string, path?: string): string | undefined {
-  if (!path) return undefined;
+export function mockupContainedRegularPath(id: string, path?: unknown): string | undefined {
+  if (typeof path !== "string" || !path) return undefined;
   try {
     const root = mockupJobDir(id);
     if (!lstatSync(root).isDirectory() || !lstatSync(path).isFile()) return undefined;
@@ -1890,28 +2061,33 @@ export function unfoldedSourceResolutionPath(job: MockupJob): string | undefined
 }
 
 export function mockupStructureArtworkPreviewPath(job: MockupJob): string | undefined {
+  if (job.flat_pouch_faces) return awaitingFlatPouchFront(job) ? verifiedFlatPouchPreview(job)?.imagePath : undefined;
   const path = mockupContainedRegularPath(job.id, job.structure_artwork_preview_path);
   return path && pngMagicAtPath(path) ? path : undefined;
 }
 
+export function mockupUnfoldedPrint(job: MockupJob, allowLegacyGeometryRetry = false): ReturnType<typeof projectUnfoldedPrint> {
+  if (job.flat_pouch_faces) return { status: "unavailable" };
+  const root = mockupJobDir(job.id);
+  return projectUnfoldedPrint({
+    request: job.unfolded_print_request,
+    asset: job.unfolded_print_asset,
+    generationId: job.current_render_generation_id || "",
+    sourceSha256: sha256RegularFile(join(root, UNFOLDED_SOURCE_NAME), root, UNFOLDED_SOURCE_MAX_BYTES),
+    pdfReady: pdfHeaderRegularFile(join(root, "assets", UNFOLDED_PRINT_NAME), root),
+    legacyGeometryRetry: allowLegacyGeometryRetry && legacyUnfoldedGeometryRetry(job),
+  });
+}
+
 export function fileOf(job: MockupJob, key: string) {
+  if (job.flat_pouch_faces || key.startsWith("read_")) {
+    return liveReadPanelFiles(job).find((item) => item.key === key);
+  }
   if (key === "unfolded_print") {
-    const projected = projectUnfoldedPrint({
-      request: job.unfolded_print_request,
-      asset: job.unfolded_print_asset,
-      generationId: job.current_render_generation_id || "",
-      sourceSha256: sha256RegularFile(join(mockupRoot(false), job.id, UNFOLDED_SOURCE_NAME), join(mockupRoot(false), job.id), UNFOLDED_SOURCE_MAX_BYTES),
-      pdfReady: pdfHeaderRegularFile(join(mockupRoot(false), job.id, "assets", UNFOLDED_PRINT_NAME), join(mockupRoot(false), job.id)),
-    });
-    if (projected.status !== "ready") return undefined;
+    if (mockupUnfoldedPrint(job).status !== "ready") return undefined;
     const path = join(mockupRoot(false), job.id, "assets", UNFOLDED_PRINT_NAME);
     if (!pdfHeaderRegularFile(path, join(mockupRoot(false), job.id)) || !underJobDir(job.id, path)) return undefined;
     return { key, path, name: UNFOLDED_PRINT_NAME };
-  }
-  if (key.startsWith("read_")) {
-    const live = liveReadPanelFiles(job.id).find((item) => item.key === key);
-    if (live?.path && existsSync(live.path) && underJobDir(job.id, live.path)) return live;
-    return undefined;
   }
   const listed = job.files.find((x) => x.key === key);
   if (!listed) return undefined;
@@ -1946,18 +2122,6 @@ export function defaultTemplatePath(): string {
     throw Object.assign(new Error("缺少花盒模板"), { status: 412 });
   }
   return hit;
-}
-
-export function assertBlenderReady(): string {
-  const blender = findBlender();
-  if (!blender) {
-    throw Object.assign(
-      new Error("本机找不到 Blender 可执行文件。请安装 Blender 或设置 BLENDER_EXECUTABLE。"),
-      { status: 412 },
-    );
-  }
-  defaultTemplatePath();
-  return blender;
 }
 
 /** Product/ground stills anywhere except assets/. Leaves assets/panel_*.png. */
@@ -2074,21 +2238,24 @@ export function deleteMockup(id: string): void {
 export function queueMockup(opts: {
   id: string;
   sourcePath: string;
+  sourceFilename: string;
   sourceReceipt?: string;
   ownerId: string;
   displayName: string;
   illustratorExecutable: string;
   title?: string;
 }): MockupJob {
-  const blender = assertBlenderReady();
   const template = defaultTemplatePath();
+  const title = (opts.title || "").trim().slice(0, 80);
   const outDir = join(mockupRoot(), opts.id);
   mkdirSync(outDir, { recursive: true });
   const product = {
     code: mockupProjectCode(opts.id),
     slug: "pack",
-    display_name: (opts.title || opts.displayName).slice(0, 40),
+    title,
+    display_name: (title || opts.displayName).slice(0, 40),
     source_ai: opts.sourcePath,
+    source_filename: opts.sourceFilename.split(/[\\/]/).pop() || basename(opts.sourcePath),
     template,
     structure_engine: "v2" as const,
   };
@@ -2096,7 +2263,7 @@ export function queueMockup(opts: {
     pipeline_name: "审稿室打样",
     output_root: outDir,
     workers: 1,
-    blender_executable: blender,
+    blender_executable: findBlender() ?? undefined,
     illustrator: { enabled: true, application: opts.illustratorExecutable },
     generate_ppt: true,
     products: [product],
@@ -2106,7 +2273,7 @@ export function queueMockup(opts: {
   const job: MockupJob = {
     id: opts.id,
     status: "queued",
-    title: (opts.title || "").trim().slice(0, 80),
+    title,
     created_at: new Date().toISOString(),
     files: [],
     owner: opts.ownerId,

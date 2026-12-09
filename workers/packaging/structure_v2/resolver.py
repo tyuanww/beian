@@ -23,6 +23,8 @@ from .dimensions import (
     solve_body_dimensions,
 )
 from .model import StructureContractError, canonicalize_structure, structure_cache_key
+from .factory_layers import FlatPouchHint
+from .flat_pouch import FLAT_POUCH_OUTLINE_UNVERIFIED, FlatFace, flat_pouch_faces
 from .pouch import (
     POUCH_REVIEW_MESSAGE,
     POUCH_UNSUPPORTED_MESSAGE,
@@ -79,6 +81,7 @@ class ResolutionResult:
     resolved: dict[str, Any] | None = None
     topology: dict[str, Any] | None = None
     cache_hit: bool = False
+    flat_pouch: tuple[FlatFace, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {"status": self.status, "cache_hit": self.cache_hit}
@@ -86,6 +89,8 @@ class ResolutionResult:
             value = getattr(self, key)
             if value is not None:
                 result[key] = value
+        if self.flat_pouch:
+            result["flat_pouch"] = self.flat_pouch
         return result
 
 
@@ -647,12 +652,35 @@ def _pouch_divert(structure: Mapping[str, Any], pouch_hint: bool) -> ResolutionR
     )
 
 
+def _flat_pouch(
+    structure: dict[str, Any],
+    hint: FlatPouchHint | None,
+) -> ResolutionResult | None:
+    if hint is None or any(
+        code not in PROPOSAL_EXPECTED_VALIDATION_ERRORS
+        for code in structure["validation"]["errors"]
+    ):
+        return None
+    faces = flat_pouch_faces(structure, hint)
+    if faces:
+        return ResolutionResult(status="ready", structure=structure, flat_pouch=faces)
+    if hint == "single_or_pair":
+        return ResolutionResult(
+            status="unsupported",
+            code=FLAT_POUCH_OUTLINE_UNVERIFIED,
+            message="未识别到可出图的袋片刀线，请核对是否有一面或两面独立闭合轮廓。",
+            structure=structure,
+        )
+    return None
+
+
 def resolve_structure_payload(
     payload: Mapping[str, Any],
     *,
     cache_dir: Path | str | None = None,
     snap_tolerance_mm: float = 0.1,
     pouch_hint: bool = False,
+    flat_hint: FlatPouchHint | None = None,
 ) -> ResolutionResult:
     try:
         structure = canonicalize_structure(payload)
@@ -682,7 +710,7 @@ def resolve_structure_payload(
             proposal = derive_rectangular_face_proposal(structure)
         except TopologyError as error:
             if error.code == "structure_box_net_missing":
-                divert = _pouch_divert(structure, pouch_hint)
+                divert = _flat_pouch(structure, flat_hint) or _pouch_divert(structure, pouch_hint)
                 if divert is not None:
                     return divert
             return ResolutionResult(
@@ -715,7 +743,7 @@ def resolve_structure_payload(
         )
         proposal_topology["proposal_diagnostics"]["rejected_unconfirmable"] = rejected
         if not confirmable:
-            divert = _pouch_divert(structure, pouch_hint)
+            divert = _flat_pouch(structure, flat_hint) or _pouch_divert(structure, pouch_hint)
             if divert is not None:
                 return divert
             proposal_topology["net_proposals"] = []
@@ -745,6 +773,9 @@ def resolve_structure_payload(
             topology=topology,
         )
     if not structure["faces"]:
+        flat = _flat_pouch(structure, flat_hint)
+        if flat is not None:
+            return flat
         try:
             proposal = derive_face_proposal(structure, snap_tolerance_mm=snap_tolerance_mm)
         except TopologyError as error:
@@ -890,6 +921,7 @@ def resolve_structure(
     cache_dir: Path | str | None = None,
     snap_tolerance_mm: float = 0.1,
     pouch_hint: bool = False,
+    flat_hint: FlatPouchHint | None = None,
 ) -> ResolutionResult:
     adapted: AdaptationResult = adapt_structure(source, sidecar=sidecar)
     if adapted.status != "adapted" or adapted.structure is None:
@@ -903,4 +935,5 @@ def resolve_structure(
         cache_dir=cache_dir,
         snap_tolerance_mm=snap_tolerance_mm,
         pouch_hint=pouch_hint,
+        flat_hint=flat_hint,
     )

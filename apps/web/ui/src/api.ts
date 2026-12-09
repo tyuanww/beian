@@ -807,15 +807,11 @@ export const api = {
     }),
   confirmMockupStructure: (
     id: string,
-    anchor: {
-      proposal_id: string;
-      front_face_id: string;
-      quarter_turns: 0 | 1 | 2 | 3;
-    },
+    confirmation: MockupStructureConfirmation,
   ) =>
     request<MockupJob>(`/api/mockups/${id}/structure`, {
       method: "POST",
-      body: JSON.stringify({ anchor }),
+      body: JSON.stringify(confirmation),
     }),
   decide: (id: string, body: { hit_id: string; decision: Decision; note?: string }) =>
     request<TaskDetail>(`/api/tasks/${id}/decision`, {
@@ -881,6 +877,16 @@ export type RenderGenerationRow = {generation_id:string;mode:"legacy_import" | "
   created_at:string;actor_label?:string | null;quality_status:"unwired" | "runtime_verified" | "failed";current:boolean};
 export type RenderGenerationHistory = {items:RenderGenerationRow[];next_cursor:string | null};
 
+export type FlatPouchFace = "front" | "back";
+export type MockupStructureConfirmation = {
+  anchor: { proposal_id: string; front_face_id: string; quarter_turns: 0 | 1 | 2 | 3 };
+} | { flat_face: FlatPouchFace };
+
+type IllustratorPreviewPath = {
+  closed: boolean;
+  points: Array<[number, number, number, number, number, number]>;
+};
+
 export type MockupJob = {
   unfolded_print?: UnfoldedPrint;
   unfolded_artwork_preview_url?: string;
@@ -911,6 +917,17 @@ export type MockupJob = {
   job_started_at?: string;
   job_finished_at?: string;
   queue_ahead?: number;
+  flat_pouch_faces?: 1 | 2;
+  flat_pouch_front_face?: FlatPouchFace;
+  flat_pouch_preview?: {
+    image_url: string;
+    page_size_mm: [number, number];
+    faces: Array<{ id: FlatPouchFace; points_mm: Array<[number, number]> }>;
+  };
+  front_artwork_layers?: {
+    page_size_points: [number, number];
+    process_plates: Array<{ name: string; paths: IllustratorPreviewPath[] }>;
+  };
   structure_engine?: "v2";
   structure_status?: "analyzing" | "review_required" | "unsupported" | "ready";
   structure_code?: string;
@@ -931,10 +948,7 @@ export type MockupJob = {
       page_size_points: [number, number];
       layers: Array<{
         candidate_id: string;
-        paths: Array<{
-          closed: boolean;
-          points: Array<[number, number, number, number, number, number]>;
-        }>;
+        paths: IllustratorPreviewPath[];
         truncated: boolean;
       }>;
     };

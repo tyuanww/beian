@@ -325,6 +325,40 @@ test("打样单从立体效果切换到印刷面并完整适应窗口", async ({
   await expect(read).toBeHidden();
 });
 
+for (const count of [1, 2] as const) {
+  test(`片装面膜的 ${count} 张平面图可直接查看和下载`, async ({ page, syntheticApi }) => {
+    const mockup = completedMockup(count === 1 ? "262626262601" : "262626262602", "达肤妍细肤面膜 26H11A");
+    mockup.flat_pouch_faces = count;
+    mockup.files = [{ key: "read_front", name: "panel_front.png" }];
+    if (count === 2) mockup.files.push({ key: "read_back", name: "panel_back.png" });
+    syntheticApi.mockups.push(mockup);
+    await page.route(new RegExp(`/api/mockups/${mockup.id}/files/read_`), (route) =>
+      route.fulfill({
+        contentType: "image/svg+xml",
+        body: "<svg xmlns='http://www.w3.org/2000/svg' width='320' height='520'><rect width='320' height='520' fill='#ecdfba'/></svg>",
+      }));
+    await page.setViewportSize({ width: 960, height: 540 });
+    await page.goto(`/mockup/${mockup.id}`);
+
+    const print = page.getByRole("region", { name: "片装平面图", exact: true });
+    await expect(print).toBeVisible();
+    await expect(page.getByRole("tab", { name: "立体效果" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "调灯" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "下载六面" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "生成印刷面" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "确认正面", exact: true })).toHaveCount(0);
+    if (count === 2) await print.getByRole("tab", { name: "第 2 面" }).click();
+    const label = count === 1 ? "单面" : "第 2 面";
+    const fileKey = count === 1 ? "read_front" : "read_back";
+    await expect(print.getByRole("link", { name: `下载${label}印刷面` })).toHaveAttribute(
+      "href", `/api/mockups/${mockup.id}/files/${fileKey}?download=1`);
+    await print.getByRole("button", { name: `${label}印刷面适合宽度` }).click();
+    const viewport = print.getByRole("region", { name: `查看${label}印刷面` });
+    await expect.poll(() => viewport.evaluate((element) => element.scrollHeight > element.clientHeight)).toBe(true);
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
+  });
+}
+
 test("完成态打样单没有印刷面时提示重新打样，不用 GLB 读字", async ({ page, syntheticApi }) => {
   const mockup = completedMockup("aa11bb22cc33", "旧白底盒");
   mockup.files = [

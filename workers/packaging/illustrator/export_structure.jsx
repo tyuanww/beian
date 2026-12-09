@@ -157,6 +157,10 @@ function isProcessPlateLayerName(name) {
         n.indexOf("漏银") >= 0 || n.indexOf("烫") >= 0;
 }
 
+function isPrintOrProcessPlateLayerName(name) {
+    return String(name || "").indexOf("印刷") >= 0 || isProcessPlateLayerName(name);
+}
+
 function isNeverDefaultProposalLayerName(name) {
     var n = String(name || "");
     return n.indexOf("印刷") >= 0 || n === "表" || n.indexOf("标注") >= 0 || n.indexOf("码") >= 0;
@@ -179,6 +183,7 @@ function shouldSkipInventoryLayerName(name) {
 function isPrintFallbackEligibleLayerName(name) {
     return name.length > 0 &&
         !isFactoryKnifeLayerName(name) &&
+        name !== "上刀线" &&
         !isProcessPlateLayerName(name) &&
         !isNeverDefaultProposalLayerName(name);
 }
@@ -187,11 +192,14 @@ function uniqueFactoryKnifeLayerName(layerNames) {
     if (!layerNames || !(layerNames instanceof Array)) {
         return null;
     }
+    var upperKnife = 0;
     var daoBan = 0;
     var daoXian = 0;
     var index;
     for (index = 0; index < layerNames.length; index += 1) {
-        if (layerNames[index] === "刀版") {
+        if (layerNames[index] === "上刀线") {
+            upperKnife += 1;
+        } else if (layerNames[index] === "刀版") {
             daoBan += 1;
         } else if (layerNames[index] === "刀线") {
             daoXian += 1;
@@ -203,7 +211,7 @@ function uniqueFactoryKnifeLayerName(layerNames) {
     if (daoXian === 1 && daoBan === 0) {
         return "刀线";
     }
-    return null;
+    return upperKnife === 1 ? "上刀线" : null;
 }
 
 function uniquePrintFallbackLayerName(layerNames) {
@@ -239,6 +247,9 @@ function configuredProposalLayer(item, config) {
         return false;
     }
     var layerName = String(item.layer.name || "");
+    if (isPrintOrProcessPlateLayerName(layerName)) {
+        return false;
+    }
     for (var index = 0; index < config.proposal_layers.length; index += 1) {
         if (layerName === String(config.proposal_layers[index] || "")) {
             // Factory knife layers may be filled spot-color cuts. Other
@@ -368,7 +379,8 @@ function recordProposalLayerCandidate(candidates, layerKeys, item, artboardLeft,
         return false;
     }
     var candidateLayerName = String(item.layer.name || "");
-    if (!isFactoryKnifeLayerName(candidateLayerName) && (!item.stroked || item.filled)) {
+    if (isPrintOrProcessPlateLayerName(candidateLayerName) ||
+        (!isFactoryKnifeLayerName(candidateLayerName) && (!item.stroked || item.filled))) {
         return false;
     }
     var layerName = String(item.layer.name || "");
@@ -412,13 +424,13 @@ function recordPreviewPlateCandidate(plates, plateKeys, proposalLayerKeys, item,
     if (!item.layer) {
         return false;
     }
-    if (isFactoryKnifeLayerName(String(item.layer.name || ""))) {
-        return false;
-    }
-    if (item.stroked && !item.filled) {
-        return false;
-    }
     var layerName = String(item.layer.name || "");
+    if (isFactoryKnifeLayerName(layerName)) {
+        return false;
+    }
+    if (!isPrintOrProcessPlateLayerName(layerName) && item.stroked && !item.filled) {
+        return false;
+    }
     var layerKey = proposalLayerKey(item.layer);
     if (layerName.length === 0 || layerKey === null) {
         return false;
@@ -1898,20 +1910,22 @@ try {
             remainderItems = keptRemainder;
         }
     }
-    if (explicitRecords.length === 0) {
-        for (var plateIndex = 0; plateIndex < remainderItems.length; plateIndex += 1) {
-            if (recordPreviewPlateCandidate(
-                result.preview_plate_candidates,
-                previewPlateKeys,
-                proposalLayerKeys,
-                remainderItems[plateIndex].item,
-                artboard[0],
-                artboard[1],
-                platePreviewBudget
-            )) {
-                result.preview_plate_candidates_truncated = true;
-                break;
-            }
+    for (var plateIndex = 0; plateIndex < remainderItems.length; plateIndex += 1) {
+        var plateItem = remainderItems[plateIndex].item;
+        if (explicitRecords.length > 0 && !isProcessPlateLayerName(plateItem.layer && plateItem.layer.name)) {
+            continue;
+        }
+        if (recordPreviewPlateCandidate(
+            result.preview_plate_candidates,
+            previewPlateKeys,
+            proposalLayerKeys,
+            plateItem,
+            artboard[0],
+            artboard[1],
+            platePreviewBudget
+        )) {
+            result.preview_plate_candidates_truncated = true;
+            break;
         }
     }
     if (explicitRecords.length > 0) {
@@ -1919,8 +1933,6 @@ try {
         // Do not offer a layer fallback that this export deliberately ignored.
         result.proposal_layer_candidates = [];
         result.proposal_layer_candidates_truncated = false;
-        result.preview_plate_candidates = [];
-        result.preview_plate_candidates_truncated = false;
     }
     var chosenRecords = explicitRecords.length > 0 ? explicitRecords : proposalRecords;
     var proposalMode = explicitRecords.length === 0 && proposalRecords.length > 0;

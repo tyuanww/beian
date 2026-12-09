@@ -1,9 +1,10 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { Alert, Button, Empty } from "antd";
 import type { MockupJob } from "../api";
 import { clampScale, ZOOM_MAX, ZOOM_MIN } from "./canvasZoom";
 import { listedReadFaces, READ_FACE_LABEL, readFaceKey, type ReadFaceRole } from "./mockupReadFaces";
 import { studioAssetHref } from "./mockupStudio";
+import { MockupArtworkViewport, type ArtworkFit, type ArtworkSize } from "./MockupArtworkViewport";
 import { MockupViewTabs } from "./MockupViewTabs";
 
 const FACE_ORDER = ["front", "back", "left", "right", "top", "bottom"] as const satisfies readonly ReadFaceRole[];
@@ -12,6 +13,11 @@ const PRINT_TABS = [
   { key: "unfolded" as const, label: "2D 展开图" },
   ...FACE_ORDER.map((key) => ({ key, label: READ_FACE_LABEL[key] })),
 ];
+
+const POUCH_TABS = [
+  { key: "front", label: "第 1 面" },
+  { key: "back", label: "第 2 面" },
+] as const satisfies readonly { key: PrintView; label: string }[];
 
 export function MockupPrintView({ job, active, canCreate, submitting, error, onRequest, onDownload }: {
   job: MockupJob;
@@ -25,7 +31,8 @@ export function MockupPrintView({ job, active, canCreate, submitting, error, onR
   const [selected, setSelected] = useState<PrintView>();
   const faces = listedReadFaces(job.files);
   const firstFace = FACE_ORDER.find((face) => faces.includes(face));
-  const initialView = job.unfolded_print?.status === "ready" ? "unfolded" : firstFace ?? "unfolded";
+  const pouchFront = job.flat_pouch_faces === 2 ? job.flat_pouch_front_face : undefined;
+  const initialView = pouchFront ?? (job.unfolded_print?.status === "ready" ? "unfolded" : firstFace ?? "unfolded");
   useEffect(() => {
     if (active) setSelected((current) => current ?? initialView);
   }, [active, initialView]);
@@ -34,16 +41,31 @@ export function MockupPrintView({ job, active, canCreate, submitting, error, onR
   const view = selected ?? initialView;
   const id = `mockup-print-${job.id}`;
   const downloadZip = job.print_faces_zip?.status === "ready";
+  if (job.flat_pouch_faces === 1) {
+    const file = job.files.find((item) => item.key === readFaceKey("front"));
+    return (
+      <section className="mockup-read-faces" aria-label="片装平面图">
+        <h2 className="mockup-read-title">片装平面图</h2>
+        {file ? <ReadFaceView jobId={job.id} file={file} label="单面" onDownload={onDownload} />
+          : <Empty description="片装图暂不可用。" />}
+      </section>
+    );
+  }
+  const tabs = pouchFront ? [
+    { key: pouchFront, label: "正面" },
+    { key: pouchFront === "front" ? "back" : "front", label: "反面" },
+  ] satisfies readonly { key: PrintView; label: string }[] : job.flat_pouch_faces === 2 ? POUCH_TABS : PRINT_TABS;
+  const title = job.flat_pouch_faces ? "片装平面图" : "印刷面";
 
   return (
-    <section className="mockup-read-faces" aria-label="印刷面">
+    <section className="mockup-read-faces" aria-label={title}>
       <div className="mockup-print-heading">
-        <h2 className="mockup-read-title">印刷面</h2>
-        <Button href={downloadZip ? studioAssetHref(job.id, "print_faces_zip", "", true) : undefined}
-          disabled={!downloadZip}>下载六面</Button>
+        <h2 className="mockup-read-title">{title}</h2>
+        {!job.flat_pouch_faces ? <Button href={downloadZip ? studioAssetHref(job.id, "print_faces_zip", "", true) : undefined}
+          disabled={!downloadZip}>下载六面</Button> : null}
       </div>
-      <MockupViewTabs id={id} label="印刷面视图" tabs={PRINT_TABS} active={view} onChange={setSelected} />
-      {PRINT_TABS.map(({ key, label }) => {
+      <MockupViewTabs id={id} label={`${title}视图`} tabs={tabs} active={view} onChange={setSelected} />
+      {tabs.map(({ key, label }) => {
         const visible = key === view;
         const face = key !== "unfolded" && faces.includes(key);
         const file = face ? job.files.find((item) => item.key === readFaceKey(key)) : undefined;
@@ -69,59 +91,18 @@ export function MockupPrintView({ job, active, canCreate, submitting, error, onR
 function ReadFaceView({ jobId, file, label, onDownload }: {
   jobId: string; file: { key: string; name: string }; label: string; onDownload: () => void;
 }) {
-  const frameRef = useRef<HTMLDivElement>(null);
-  const center = useRef<{ x: number; y: number } | null>(null);
   const [bad, setBad] = useState(false);
   const [scale, setScale] = useState(ZOOM_MIN);
-  const [natural, setNatural] = useState({ width: 0, height: 0 });
-  const [frameSize, setFrameSize] = useState({ width: 0, height: 0 });
+  const [fit, setFit] = useState<ArtworkFit>("whole");
+  const [natural, setNatural] = useState<ArtworkSize>();
 
-  useLayoutEffect(() => {
-    const frame = frameRef.current;
-    if (!frame || bad) return;
-    const stage = frame.closest(".stage");
-    const measure = () => {
-      const top = frame.getBoundingClientRect().top + (stage?.scrollTop ?? window.scrollY);
-      const bottom = Math.min(window.innerHeight, stage?.getBoundingClientRect().bottom ?? window.innerHeight);
-      const available = `${Math.max(160, Math.floor(bottom - top - 12))}px`;
-      if (frame.style.getPropertyValue("--mockup-read-available") !== available) {
-        frame.style.setProperty("--mockup-read-available", available);
-      }
-      const { clientWidth: width, clientHeight: height } = frame;
-      setFrameSize((previous) => previous.width === width && previous.height === height ? previous : { width, height });
-    };
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(frame);
-    window.addEventListener("resize", measure);
-    return () => {
-      observer.disconnect();
-      window.removeEventListener("resize", measure);
-    };
-  }, [bad]);
-
-  const zoomTo = (next: number) => {
-    const frame = frameRef.current;
-    if (frame) {
-      center.current = {
-        x: (frame.scrollLeft + frame.clientWidth / 2) / Math.max(1, frame.scrollWidth),
-        y: (frame.scrollTop + frame.clientHeight / 2) / Math.max(1, frame.scrollHeight),
-      };
-    }
-    setScale(clampScale(next));
-  };
-  useLayoutEffect(() => {
-    const frame = frameRef.current;
-    const point = center.current;
-    center.current = null;
-    if (!frame || !point) return;
-    frame.scrollLeft = scale === ZOOM_MIN ? 0 : point.x * frame.scrollWidth - frame.clientWidth / 2;
-    frame.scrollTop = scale === ZOOM_MIN ? 0 : point.y * frame.scrollHeight - frame.clientHeight / 2;
-  }, [scale]);
+  function chooseFit(next: ArtworkFit) {
+    setFit(next);
+    setScale(ZOOM_MIN);
+  }
 
   if (bad) return <p className="page-lead" role="status">这张图无法显示，请重新生成。</p>;
-  const loaded = natural.width > 0 && natural.height > 0 && frameSize.width > 0 && frameSize.height > 0;
-  const fit = loaded ? Math.min(frameSize.width / natural.width, frameSize.height / natural.height) : 0;
+  const loaded = Boolean(natural);
   const href = studioAssetHref(jobId, file.key, "");
 
   return (
@@ -129,11 +110,13 @@ function ReadFaceView({ jobId, file, label, onDownload }: {
       <div className="mockup-read-toolbar">
         <div className="mockup-read-tools">
           <Button disabled={!loaded || scale <= ZOOM_MIN} aria-label={`缩小${label}印刷面`}
-            onClick={() => zoomTo(scale / 1.2)}>缩小</Button>
-          <Button disabled={!loaded || scale === ZOOM_MIN} aria-label={`恢复${label}印刷面适合窗口`}
-            onClick={() => zoomTo(ZOOM_MIN)}>适合窗口</Button>
+            onClick={() => setScale(clampScale(scale / 1.2))}>缩小</Button>
+          <Button disabled={!loaded || (fit === "whole" && scale === ZOOM_MIN)}
+            aria-label={`恢复${label}印刷面适合窗口`} onClick={() => chooseFit("whole")}>适合窗口</Button>
+          <Button disabled={!loaded || (fit === "width" && scale === ZOOM_MIN)}
+            aria-label={`${label}印刷面适合宽度`} onClick={() => chooseFit("width")}>适合宽度</Button>
           <Button disabled={!loaded || scale >= ZOOM_MAX} aria-label={`放大${label}印刷面`}
-            onClick={() => zoomTo(scale * 1.2)}>放大</Button>
+            onClick={() => setScale(clampScale(scale * 1.2))}>放大</Button>
           <span className="sr-only" role="status">{scale > ZOOM_MIN ? `${Math.round(scale * 100)}%` : ""}</span>
         </div>
         <div className="mockup-read-tools">
@@ -142,16 +125,13 @@ function ReadFaceView({ jobId, file, label, onDownload }: {
             aria-label={`下载${label}印刷面`} onClick={onDownload}>下载</Button>
         </div>
       </div>
-      <div className="mockup-read-frame" ref={frameRef} tabIndex={0} role="region"
-        aria-label={`查看${label}印刷面`} aria-busy={!loaded}>
-        <div className="mockup-read-zoom">
-          {!loaded ? <p className="page-lead">正在加载图片…</p> : null}
-          <img src={href} alt={`${label}印刷面`} decoding="async" draggable={false}
-            style={{ width: natural.width * fit * scale, height: natural.height * fit * scale }}
-            onLoad={(event) => setNatural({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })}
-            onError={() => setBad(true)} />
-        </div>
-      </div>
+      <MockupArtworkViewport className="mockup-read-frame" sourceSize={natural} fit={fit} scale={scale}
+        label={`查看${label}印刷面`} aria-busy={!loaded}>
+        {!loaded ? <p className="page-lead">正在加载图片…</p> : null}
+        <img src={href} alt={`${label}印刷面`} decoding="async" draggable={false}
+          onLoad={(event) => setNatural({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })}
+          onError={() => setBad(true)} />
+      </MockupArtworkViewport>
     </figure>
   );
 }
