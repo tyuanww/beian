@@ -83,6 +83,51 @@ test("admin 侧栏仍有设置，裁剪后的空分组不进菜单", async ({ pa
   await expect(aside.getByRole("menuitem")).not.toContainText(["密钥"]);
   await expect(aside.getByText("残缺分组")).toHaveCount(0);
   expect(calls).toContain("/api/settings");
+  await page.goto("/settings?group=费用账单");
+  await expect(aside.getByRole("menuitem", { name: "费用", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "外观", exact: true })).toBeVisible();
+  expect(calls.every((path) => path === "/api/settings")).toBe(true);
+});
+
+test("管理员检查运行状态时保留登录、文字识别和本机软件，移除 AI 复核", async ({ page }) => {
+  await asRole(page, "admin");
+  const checked: string[] = [];
+  await page.route("**/api/settings/probe", async (route) => {
+    const { id } = route.request().postDataJSON();
+    checked.push(id);
+    await route.fulfill({ json: { id, ok: true, message: "已检查" } });
+  });
+
+  await page.goto("/settings");
+  await page.getByRole("menuitem", { name: "运行状态", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "运行状态", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "登录设置", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "文字识别", exact: true })).toBeVisible();
+  await expect(page.getByText("AI 复核", { exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: "检查全部" }).click();
+  await expect(page.getByText("6 / 6 正常", { exact: true })).toBeAttached();
+  expect(checked.sort()).toEqual(["baidu", "blender", "feishu", "illustrator", "lark", "python"]);
+
+  await page.goto(`/settings?group=${encodeURIComponent("MiniMax（可选）")}`);
+  await expect(page.getByRole("heading", { name: "外观", exact: true })).toBeVisible();
+});
+
+test("旧版色块默认改用下划线，重新选色块后刷新仍保留", async ({ page }) => {
+  await asRole(page, "admin");
+  await page.addInitScript(() => {
+    if (sessionStorage.getItem("seed_legacy_appearance")) return;
+    sessionStorage.setItem("seed_legacy_appearance", "1");
+    localStorage.setItem("wb_appearance:ou_e2e_synthetic", JSON.stringify({ theme: "dark", fontPx: 20, diffMarkers: "color" }));
+  });
+  await page.goto("/settings");
+  const html = page.locator("html");
+  await expect(html).toHaveAttribute("data-theme", "dark");
+  await expect(html).toHaveAttribute("data-diff", "underline");
+  await expect(page.getByLabel("字号像素")).toHaveValue("20");
+  await page.getByText("色块", { exact: true }).click();
+  await expect(html).toHaveAttribute("data-diff", "color");
+  await page.reload();
+  await expect(html).toHaveAttribute("data-diff", "color");
 });
 
 for (const theme of ["light", "dark"] as const) {

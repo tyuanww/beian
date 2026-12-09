@@ -11,6 +11,7 @@ export type Appearance = {
 };
 
 export const APPEARANCE_KEY = "wb_appearance";
+const APPEARANCE_STORAGE_VERSION = 1;
 
 export function appearanceStorageKey(openId = ""): string {
   const id = (openId || "").trim();
@@ -27,7 +28,7 @@ export const APPEARANCE_DEFAULT: Appearance = {
   fontPx: FONT_PX_DEFAULT,
   glassStyle: "frost",
   glassContrast: GLASS_CONTRAST_DEFAULT,
-  diffMarkers: "color",
+  diffMarkers: "underline",
 };
 
 export function isGlassOn(style: GlassStyle): boolean {
@@ -105,15 +106,22 @@ export function parseAppearance(raw: unknown): Appearance {
   };
 }
 
+function parseStoredAppearance(serialized: string): Appearance {
+  const raw: unknown = JSON.parse(serialized);
+  const prefs = parseAppearance(raw);
+  const version = raw && typeof raw === "object" && "version" in raw ? raw.version : undefined;
+  // 旧版保存整个偏好，无法区分是否主动选过颜色。
+  if (version === undefined && prefs.diffMarkers === "color") {
+    prefs.diffMarkers = APPEARANCE_DEFAULT.diffMarkers;
+  }
+  return prefs;
+}
+
 export function loadAppearance(openId = ""): Appearance {
   try {
-    const raw = localStorage.getItem(appearanceStorageKey(openId));
-    if (!raw && openId) {
-      const legacy = localStorage.getItem(APPEARANCE_KEY);
-      if (legacy) return parseAppearance(JSON.parse(legacy) as unknown);
-    }
-    if (!raw) return { ...APPEARANCE_DEFAULT };
-    return parseAppearance(JSON.parse(raw) as unknown);
+    const stored = localStorage.getItem(appearanceStorageKey(openId))
+      || (openId ? localStorage.getItem(APPEARANCE_KEY) : null);
+    return stored ? parseStoredAppearance(stored) : { ...APPEARANCE_DEFAULT };
   } catch {
     return { ...APPEARANCE_DEFAULT };
   }
@@ -121,7 +129,7 @@ export function loadAppearance(openId = ""): Appearance {
 
 export function saveAppearance(next: Appearance, openId = ""): void {
   try {
-    localStorage.setItem(appearanceStorageKey(openId), JSON.stringify(next));
+    localStorage.setItem(appearanceStorageKey(openId), JSON.stringify({ ...next, version: APPEARANCE_STORAGE_VERSION }));
   } catch {
     /* ignore quota / private mode */
   }

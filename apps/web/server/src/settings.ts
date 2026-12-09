@@ -148,29 +148,6 @@ export const CATALOG: SettingField[] = [
     help: "与账单 AK 成对。账号需开通财务只读。",
   },
   {
-    group: "MiniMax（可选）",
-    key: "MINIMAX_ENABLED",
-    label: "启用语义复核",
-    kind: "toggle",
-    help: "关了不影响主对照。",
-    default: "false",
-  },
-  {
-    group: "MiniMax（可选）",
-    key: "MINIMAX_API_KEY",
-    label: "API Key",
-    kind: "secret",
-    help: "可选。",
-  },
-  {
-    group: "MiniMax（可选）",
-    key: "MINIMAX_MODEL",
-    label: "模型名",
-    kind: "text",
-    default: "MiniMax-M3",
-    help: "默认 MiniMax-M3。只填国内能用的模型，探测是 GET /v1/models 模型列表，不是对话。",
-  },
-  {
     group: "本机依赖",
     key: "WB_PYTHON",
     label: "Python 解释器",
@@ -212,7 +189,11 @@ export const CATALOG: SettingField[] = [
   },
 ];
 
-const SECRET_KEYS = new Set(CATALOG.filter((f) => f.kind === "secret").map((f) => f.key));
+const SECRET_KEYS = new Set([
+  ...CATALOG.filter((f) => f.kind === "secret").map((f) => f.key),
+  // 账单仍可读取已保存的密钥，探测错误仍需脱敏。
+  "MINIMAX_API_KEY",
+]);
 
 /** Python 旧代码还认 BAIDU_API_KEY 别名。 */
 const ALIASES: Record<string, string[]> = {
@@ -379,7 +360,6 @@ export function publicView(opts: { admin: boolean }) {
     probes: [
       { id: "feishu", label: "飞书应用" },
       { id: "baidu", label: "百度 OCR" },
-      { id: "minimax", label: "MiniMax" },
       { id: "python", label: "对照 Python" },
       { id: "blender", label: "Blender" },
       { id: "illustrator", label: "Illustrator" },
@@ -596,37 +576,12 @@ function probeLark(): ProbeResult {
   return { id, ok: true, message: `已找到 lark-cli，将推给 ${oid.slice(0, 8)}…` };
 }
 
-async function probeMinimax(): Promise<ProbeResult> {
-  const id = "minimax";
-  const key = getSetting("MINIMAX_API_KEY");
-  if (!/^(1|true|yes|on)$/i.test(getSetting("MINIMAX_ENABLED"))) {
-    if (!key) return { id, ok: true, message: "未启用（不影响主对照）", code: "disabled" };
-    return { id, ok: true, message: "已填 Key，语义复核未开" };
-  }
-  if (!key) return { id, ok: false, message: "已启用但还没填 API Key" };
-  const urls = ["https://api.minimaxi.com/v1/models", "https://api.minimax.io/v1/models"];
-  for (const url of urls) {
-    try {
-      const res = await fetch(url, {
-        headers: { Authorization: `Bearer ${key}` },
-        signal: AbortSignal.timeout(8000),
-      });
-      if (res.ok) return { id, ok: true, message: `Key 能调通模型列表 GET /v1/models · ${url} · 不是对话，也不是余额` };
-    } catch {
-      /* try next */
-    }
-  }
-  return { id, ok: false, message: "Key 调不通模型列表，核对国内/国际域名和 Key 种类" };
-}
-
 export async function runProbe(id: string): Promise<ProbeResult> {
   switch (id) {
     case "feishu":
       return probeFeishu();
     case "baidu":
       return probeWorker("baidu");
-    case "minimax":
-      return probeMinimax();
     case "python":
       return probeWorker("python");
     case "blender":

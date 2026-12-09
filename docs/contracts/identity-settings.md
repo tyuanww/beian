@@ -8,17 +8,17 @@
 
 飞书推送不必装 lark-cli。点「发一条测试」用已填的飞书应用发给**当前登录**；成功才打开 `FEISHU_ENABLED` 并在空时写入 `FEISHU_OPEN_ID`。`lark_send` 走 `POST /api/settings/probe`，权限见下文 0.31.1.14 一节。开工板绿 ≠ 籽烨已收到。「发一条测试」只发给点按钮的当前登录管理员，不能代发给别人；`FEISHU_OPEN_ID` 为空时，第一次测试成功会把接收人写成这位管理员，所以要先填好接收人再测。真实通知（签字完成、对照/打样完成或失败、Illustrator 看门狗告警）都不指定收件人，统一发给 `FEISHU_OPEN_ID` 这一个人，且只在 `FEISHU_ENABLED` 打开时发送。要确认籽烨作为审稿接收人能收到：管理员核对 `FEISHU_OPEN_ID` 填的是她，再由她确认收到下一条真实通知。不要把开关 / open_id / bot 当主路径让人手填。探测 id `lark_send` 的 pending/结果必须画在行 `lark`，否则按钮看起来没反应。
 
-MiniMax 未开语义复核是「未用」，不是「可用」；探测是 `GET /v1/models`，不是对话也不是余额。百度 OCR 绿 = 对照同款识别接口通了，不是静默授权。已通的密钥默认折叠，点开才改。
+「文字识别」检查审稿台使用的百度 OCR 接口。已填写的密钥默认折叠，点开才改。设置和开工板已移除 MiniMax 配置和连接检查。后台费用查询可继续使用已保存的 MiniMax 凭证。
 
-开工板是线性进度 + 7 行清单，不要画成圆环仪表，不要用「通 / 不通」当状态字。界面单测只测纯函数，不引入 RTL。
+开工板以线性进度显示六项检查。检查项包括飞书登录、消息通知、文字识别、Python、Blender 和 Illustrator。状态词用「未检查」「检查中」「正常」「超时」「待处理」。界面单测覆盖纯函数，浏览器测试覆盖检查入口。
 
 ## 设置接口按角色裁剪（0.31.1.14）
 
 实现：`apps/web/server/src/settings.ts` 的 `publicView({ admin })`、`trimFieldForNonAdmin`、`nonAdminHealth`；路由在 `apps/web/server/src/index.ts`。未登录一律 401（`need()`），角色取自当前会话；会话每次查找都按账号目录重读角色（`apps/web/server/src/auth.ts` 中 `account.role !== s.role` 时同步并落盘），管理员被降级后下一次请求即按新角色裁剪或 403。
 
-- `GET /api/settings`：管理员返回不变。非管理员（reviewer / viewer）每个字段保留元数据 `key`、`label`、`kind`、`help`、`restart`、`adminOnly` 和 `set`；除 `kind: "toggle"`（`WB_PUBLIC`、`WB_DEV_DISPLAY_LOGIN`、`FEISHU_ENABLED`、`MINIMAX_ENABLED`）与 `WB_MAX_UPLOAD_MB` 外，`value`、`last4` 两个键整体省略，不返回空串或 null。`derived` 只剩 `tenant_key_filled`（去掉 `redirect_uri`、`python`）；`health.mockup.detail` 在已配置时改为「已配置 Blender」，不含路径，其余 `health` 项原样。队列等其余顶层字段不变。
+- 管理员通过 `GET /api/settings` 读取完整设置。对非管理员（reviewer / viewer），每个字段保留元数据 `key`、`label`、`kind`、`help`、`restart`、`adminOnly` 和 `set`。只有开关 `WB_PUBLIC`、`WB_DEV_DISPLAY_LOGIN`、`FEISHU_ENABLED` 以及 `WB_MAX_UPLOAD_MB` 保留 `value` 和 `last4`。`derived` 只返回 `tenant_key_filled`。配置 Blender 后，`health.mockup.detail` 显示「已配置 Blender」。其余 `health` 项和队列字段按原值返回。
 - `POST /api/settings/probe`（含飞书「发一条测试」`lark_send`）、`GET /api/settings/billing`、`POST /api/settings/billing/refresh`：非管理员 403。`POST /api/settings` 原本即仅管理员，返回的视图按管理员口径。
-- `POST /api/settings/probe` 与 `lark_send` 失败时 JSON 可带稳定 `code`，供设置页和开工板判断，不靠匹配 `message`：`feishu_credentials`（还没填 App ID / Secret）、`timeout`（连飞书超时）；MiniMax 探测在开关关且没填 Key 时 `ok: true` 且 `code: "disabled"`。设置页凭证失败时 `code === "feishu_credentials"` 才自动展开「飞书登录」分组；开工板用 `disabled` / `timeout` 显示「未启用」/「超时」。
+- `POST /api/settings/probe` 与 `lark_send` 失败时可返回稳定的 `code`。检测到 `feishu_credentials` 时，设置页为缺少应用凭证的测试通知展开「飞书登录」。开工板将 `timeout` 显示为「超时」。
 - 已接受的低风险：非管理员仍能从 `set` 看出哪些密钥/字段已填，看不到值和末四位。
 - 有意的行为变化：reviewer 不能再自己点飞书「发一条测试」，只能由管理员测。
 - 任务报错按角色脱敏（`apps/web/server/src/pathRedact.ts` 的 `redactLocalPaths`）：

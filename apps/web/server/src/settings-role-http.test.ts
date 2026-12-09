@@ -7,6 +7,7 @@ process.env.VITEST = "1";
 process.env.WB_DATA_DIR = DATA_DIR;
 process.env.WB_HOST = "127.0.0.1";
 process.env.WB_PORT = "0";
+process.env.MINIMAX_ENABLED = "false";
 
 const { app } = await import("./index.js");
 const { issueSessionForTest } = await import("./auth.js");
@@ -38,7 +39,7 @@ saveSettings({
   WB_PUBLIC: "false",
 });
 
-const VISIBLE_VALUE = new Set(["WB_PUBLIC", "WB_DEV_DISPLAY_LOGIN", "FEISHU_ENABLED", "MINIMAX_ENABLED", "WB_MAX_UPLOAD_MB"]);
+const VISIBLE_VALUE = new Set(["WB_PUBLIC", "WB_DEV_DISPLAY_LOGIN", "FEISHU_ENABLED", "WB_MAX_UPLOAD_MB"]);
 
 function auth(role: "admin" | "reviewer" | "viewer") {
   const s = issueSessionForTest(`角色-${role}`, role, `ou_role_trim_${role}`);
@@ -55,14 +56,18 @@ async function getSettings(role: "admin" | "reviewer" | "viewer"): Promise<{ raw
 const fieldsOf = (v: View) => v.groups.flatMap((g) => g.fields);
 
 describe("settings role trim", () => {
-  it("admin view keeps values, last4, derived paths and health detail", async () => {
+  it("admin view lists current settings and keeps values, last4, derived paths and health detail", async () => {
     const { view } = await getSettings("admin");
     const fields = fieldsOf(view);
+    assert.equal(view.groups.some((group) => group.title.includes("MiniMax")), false);
+    assert.equal(fields.some((field) => field.key.startsWith("MINIMAX_")), false);
+    assert.deepEqual(view.probes.map((p) => p.id), ["feishu", "baidu", "python", "blender", "illustrator", "lark"]);
     for (const f of fields) {
       assert.ok("value" in f, `${f.key} value`);
       assert.ok("last4" in f, `${f.key} last4`);
     }
     assert.equal(fields.find((f) => f.key === "FEISHU_TENANT_KEY")?.value, "tenant_role_trim_key");
+    assert.equal(fields.find((f) => f.key === "BAIDU_OCR_API_KEY")?.set, true);
     assert.equal(fields.find((f) => f.key === "WB_PYTHON")?.value, "/Users/someone/role-trim/.venv/bin/python");
     assert.equal(fields.find((f) => f.key === "FEISHU_APP_SECRET")?.value, "");
     assert.match(String(fields.find((f) => f.key === "FEISHU_APP_SECRET")?.last4), /7777/);
@@ -70,6 +75,16 @@ describe("settings role trim", () => {
     assert.equal(view.derived?.tenant_key_filled, true);
     assert.equal(view.health?.mockup.ok, true);
     assert.ok(view.health?.mockup.detail.includes(BLENDER));
+  });
+
+  it("admin receives an unknown probe result for the retired MiniMax id", async () => {
+    const res = await app.request("/api/settings/probe", {
+      method: "POST",
+      headers: auth("admin"),
+      body: JSON.stringify({ id: "minimax" }),
+    });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { id: "minimax", ok: false, message: "未知探测" });
   });
 
   for (const role of ["reviewer", "viewer"] as const) {

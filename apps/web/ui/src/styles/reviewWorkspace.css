@@ -143,32 +143,40 @@ html[data-theme="dark"] .review-thumbs { background: #1f1a24; }
 .review-spot-head button { margin-left: auto; min-height: 44px; border: 0; background: none; color: var(--accent); cursor: pointer; }
 .review-spot-away { color: var(--muted); font-size: 13px; }
 .review-spot-body { overflow: auto; min-height: 0; }
-.review-spot-card .review-evidence-grid { grid-template-columns: 1fr 1fr; }
+.review-spot-card .review-evidence-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .review-spot-foot { display: grid; gap: 8px; margin-top: 8px; }
 .review-spot-nav { display: flex; gap: 8px; }
 .review-spot-nav button, .review-spot-foot .review-verdicts button { min-height: 44px; }
 .review-spot-nav button { flex: 1; border: 1px solid var(--line); border-radius: 10px; background: var(--stage); cursor: pointer; }
 /* 到头的上一项 / 下一项：和签字一样，灰底灰字灰边，不整颗变淡。 */
 .review-spot-nav button:disabled { opacity: 1; cursor: not-allowed; color: var(--muted); background: var(--accent-mist); border-color: var(--line); }
-/* 整句对照由卡身滚动。右栏证据仍用 app.css 的 7.5em。 */
-.review-spot-card .review-evidence-value { max-height: none; overflow: visible; }
+.review-spot-card .review-evidence-value { max-height: none; overflow: visible; overflow-wrap: anywhere; }
+.review-spot-card .review-spot-excerpt { white-space: pre-wrap; }
 .review-spot-aside, .review-spot-omit, .review-spot-empty { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
 .review-spot-mark {
+  text-decoration: underline 2px var(--accent);
+  text-underline-offset: 0.16em;
+  text-decoration-skip-ink: none;
+}
+html[data-diff="color"] .review-spot-mark {
+  text-decoration: none;
   background: color-mix(in srgb, var(--pin) 72%, transparent);
   border-radius: 3px;
   padding: 0 2px;
   box-decoration-break: clone;
   -webkit-box-decoration-break: clone;
 }
+.review-spot-space-mark { box-shadow: 0 2px var(--accent); }
+html[data-diff="off"] .review-spot-mark { text-decoration: none; }
+html[data-diff="off"] .review-spot-space-mark { box-shadow: none; }
+html[data-diff="off"] .review-spot-gap { background: transparent; }
 .review-spot-locus {
   margin: 0 0 8px;
   padding: 8px 10px;
   border-radius: 10px;
   background: color-mix(in srgb, var(--pin) 14%, var(--stage));
 }
-.review-spot-locus h3 { margin: 0; font-size: 14px; font-weight: 650; }
-.review-spot-locus-detail { margin: 2px 0 6px; font-weight: 650; }
-.review-spot-locus-line { margin: 2px 0; line-height: 1.55; overflow-wrap: break-word; }
+.review-spot-locus-detail { margin: 0; font-weight: 650; }
 .review-spot-gap {
   display: inline-block;
   width: 2px;
@@ -179,7 +187,7 @@ html[data-theme="dark"] .review-thumbs { background: #1f1a24; }
   border-radius: 1px;
 }
 /* 深色里 --pin 是浅色。混太满会压住浅字，所以比浅色主题更淡。 */
-html[data-theme="dark"] .review-spot-mark { background: color-mix(in srgb, var(--pin) 46%, transparent); }
+html[data-theme="dark"][data-diff="color"] .review-spot-mark { background: color-mix(in srgb, var(--pin) 46%, transparent); }
 .review-flat-detail .review-spoken p { margin: 2px 0; font-size: var(--ui-font, 16px); }
 .review-flat-detail .review-evidence-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .review-verdicts { display: flex; gap: 8px; }

@@ -785,6 +785,66 @@ test("锁页后收起撤销提示", async ({ page, syntheticApi }) => {
   expect(await page.getByTestId("review-undo-toast").count()).toBe(0);
 });
 
+test("对照卡只显示差异附近，默认用下划线，全文可展开", async ({ page, syntheticApi }) => {
+  await page.addInitScript(() => localStorage.setItem("wb_review_spot", "on"));
+  const task = reviewTask("c425629dd551");
+  const prefix = "开头信息".repeat(16) + "西瓜果提取物、茶叶精华";
+  const suffix = "、泛醇和其他微量成分：" + "结尾信息".repeat(16);
+  const difference = "水解透明质酸钠";
+  const manuscript = prefix + difference + suffix;
+  task.hits = [{
+    id: "hit_ingredient", field: "化妆品成分表", status: "多字",
+    pdf: difference, manuscript, pdf_span: [Array.from(prefix).length, Array.from(prefix + difference).length],
+    excel_row_count: 1, excel_standard: prefix + suffix, excel_span_omit: "unmatched", page: 1, decision: "pending",
+    bboxes: [{ page: 1, left: 100, top: 160, width: 55, height: 24, role: "hit" }],
+  }];
+  syntheticApi.tasks.push(task);
+  await page.goto(`/review/${task.id}`);
+  const card = page.getByTestId("review-spot");
+  await expect(card).toBeVisible();
+  await expect(page.locator("html")).toHaveAttribute("data-diff", "underline");
+  const excerpts = card.locator(".review-spot-excerpt");
+  await expect(excerpts).toHaveCount(2);
+  const lines = await excerpts.allTextContents();
+  expect(lines.every((line) => Array.from(line).length <= 30)).toBe(true);
+  await expect(excerpts.first().locator(".review-spot-mark")).toHaveText(difference);
+  await expect(excerpts.first().locator(".review-spot-mark")).toHaveCSS("text-decoration-line", "underline");
+  await expect(excerpts.nth(1).getByRole("img", { name: "这里" })).toBeVisible();
+  await expect(card.getByText("对不上整句，没有标出")).toHaveCount(0);
+  await card.screenshot({ path: test.info().outputPath("review-diff-focus.png") });
+  const full = card.locator("details.review-evidence-details");
+  await expect(full.locator("p").first()).toBeHidden();
+  await full.getByText("查看全文").click();
+  await expect(full.locator("p").first()).toBeVisible();
+  await expect(full.locator("p").first()).toHaveText(manuscript);
+});
+
+for (const sample of [
+  { id: "c425629dd552", status: "多空格", got: " ", expected: "", manuscript: "ALPHA  BETA", standard: "ALPHA BETA", hint: "多了空格" },
+  { id: "c425629dd553", status: "缺空格", got: "", expected: " ", manuscript: "ALPHABETA", standard: "ALPHA BETA", hint: "少了空格" },
+  { id: "c425629dd554", status: "错字", got: "白", expected: "百", manuscript: "白白成分白", standard: "白百成分百", hint: "稿上读到「白」，确认单片段「百」" },
+]) {
+  test(`对照卡无法定位时仍说明${sample.status}差异`, async ({ page, syntheticApi }) => {
+    await page.addInitScript(() => localStorage.setItem("wb_review_spot", "on"));
+    const task = reviewTask(sample.id);
+    task.verbatim_check = true;
+    const prefix = "前段通用说明".repeat(10);
+    const omit = sample.status === "错字" ? { pdf_span_omit: "duplicate", excel_span_omit: "duplicate" } as const : {};
+    task.hits = [{
+      id: "hit_unlocated", field: "成分表", status: sample.status, pdf: sample.got, excel_value: sample.expected,
+      manuscript: prefix + sample.manuscript, excel_row_count: 1, excel_standard: prefix + sample.standard,
+      page: 1, decision: "pending", ...omit,
+      bboxes: [{ page: 1, left: 100, top: 160, width: 55, height: 24, role: "hit" }],
+    }];
+    syntheticApi.tasks.push(task);
+    await page.goto(`/review/${task.id}`);
+    const card = page.getByTestId("review-spot");
+    await expect(card.getByText(sample.hint, { exact: true })).toBeVisible();
+    await expect(card.getByRole("img", { name: "这里" })).toHaveCount(0);
+    await expect(card.getByText("查看全文")).toBeVisible();
+  });
+}
+
 test("对照：每条框出范围，对照窗贴在当前框右侧，右栏只留清单", async ({ page, syntheticApi }) => {
   await page.addInitScript(() => localStorage.setItem("wb_review_spot", "on"));
   const task = reviewTask("e5969b58cdb8");

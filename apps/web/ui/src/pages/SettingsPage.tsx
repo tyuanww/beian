@@ -2,13 +2,11 @@ import { useEffect, useMemo, useState } from "react";
 import { Alert, App, Button, Form, Input, Menu, Segmented, Switch, Typography } from "antd";
 import {
   api,
-  type BillingView,
   type ProbeResult,
   type SettingFieldView,
   type SettingsView,
 } from "../api";
-import { initialDraft, normalizeSettings, resolveGroup, secretPlaceholder, settingsActions, valuesToSave, virtualGroups } from "./settingsView";
-import { BillingPane } from "../features/billing/BillingPane";
+import { initialDraft, normalizeSettings, resolveGroup, secretPlaceholder, settingsActions, valuesToSave } from "./settingsView";
 import { AppearancePane } from "../chrome/AppearancePane";
 import {
   BOARD_ROWS,
@@ -68,8 +66,6 @@ export function SettingsPage({
   const [scanMsg, setScanMsg] = useState("");
   const [scanBusy, setScanBusy] = useState(false);
   const [pick, setPick] = useState<Record<string, string>>({});
-  const [billing, setBilling] = useState<BillingView | null>(null);
-  const [billBusy, setBillBusy] = useState(false);
   const [openSecrets, setOpenSecrets] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
@@ -95,37 +91,11 @@ export function SettingsPage({
     };
   }, []);
 
-  useEffect(() => {
-    if (group !== "费用账单" || !allow.billing) return;
-    let cancelled = false;
-    void api
-      .billing()
-      .then((b) => {
-        if (!cancelled) setBilling(b);
-      })
-      .catch(() => {
-        /* 稍后手动刷 */
-      });
-    const onFocus = () => {
-      void api
-        .billing()
-        .then((b) => {
-          if (!cancelled) setBilling(b);
-        })
-        .catch(() => undefined);
-    };
-    window.addEventListener("focus", onFocus);
-    return () => {
-      cancelled = true;
-      window.removeEventListener("focus", onFocus);
-    };
-  }, [group, allow.billing]);
-
   const catalogGroup = view?.groups.find((g) => g.title === group);
   const menuItems = useMemo(() => {
-    const extra = virtualGroups(canAdmin).map((key) => ({ key, label: shortGroupLabel(key) }));
+    const extra = Array.from(VIRTUAL, (key) => ({ key, label: shortGroupLabel(key) }));
     return [...extra, ...(view?.groups || []).map((g) => ({ key: g.title, label: shortGroupLabel(g.title) }))];
-  }, [view, canAdmin]);
+  }, [view]);
 
   function setField(key: string, value: string) {
     setDraft((prev) => ({ ...prev, [key]: value }));
@@ -150,7 +120,7 @@ export function SettingsPage({
       } catch {
         bounce = "";
       }
-      if (bounce) {
+      if (BOARD_ROWS.some((row) => row.id === bounce)) {
         setGroup("开工板");
         void probe(bounce);
       }
@@ -287,19 +257,6 @@ export function SettingsPage({
     setGroup(row.group);
   }
 
-  async function refreshBills() {
-    if (!allow.billing) return;
-    setBillBusy(true);
-    try {
-      setBilling(await api.refreshBilling());
-      message.success("费用已刷新。");
-    } catch (err: unknown) {
-      message.error(err instanceof Error ? err.message : "账单刷新失败");
-    } finally {
-      setBillBusy(false);
-    }
-  }
-
   if (loading) {
     return (
       <section className="settings-page">
@@ -371,11 +328,7 @@ export function SettingsPage({
           </div>
           <div className="settings-main-head">
             <h2 className="settings-group-title">{shortGroupLabel(group)}</h2>
-            {group === "费用账单" && allow.billing ? (
-              <Button type="primary" loading={billBusy} onClick={() => void refreshBills()}>
-                刷新费用
-              </Button>
-            ) : group === "开工板" ? (
+            {group === "开工板" ? (
               <div className="setup-actions">
                 <Button onClick={() => void scanPc()} loading={scanBusy} disabled={!canAdmin}>
                   {canAdmin ? "扫描环境" : "需管理员"}
@@ -415,9 +368,8 @@ export function SettingsPage({
             />
           ) : null}
 
-          {group === "费用账单" && allow.billing ? <BillingPane billing={billing} /> : null}
-
           {wizard && !hideWizard ? <WizardSteps guide={wizard} /> : null}
+          {wizard && hideWizard ? <p className="wizard-intro">{wizard.intro}</p> : null}
           {group === "本机依赖" ? <p className="wizard-intro">{HOST_INTRO}</p> : null}
 
           {groupProbes.map((p) => {
@@ -546,7 +498,7 @@ function SetupBoard({
               (firstBad
                 ? `下一步：${firstBad.title}`
                 : ok === BOARD_ROWS.length && done.length
-                  ? "七条探测通过"
+                  ? "全部检查通过"
                   : "")}
           </span>
         </div>

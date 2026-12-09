@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import { makeTestTempDir } from "./testTemp.js";
 
-process.env.WB_DATA_DIR = makeTestTempDir("beian-set-");
+const DATA_DIR = makeTestTempDir("beian-set-");
+process.env.WB_DATA_DIR = DATA_DIR;
+writeFileSync(join(DATA_DIR, "settings.secrets.json"), JSON.stringify({ MINIMAX_API_KEY: "saved-billing-key" }));
 
 const { saveSettings, getSetting, publicView, runProbe } = await import("./settings.js");
 
@@ -43,15 +47,14 @@ describe("settings mask", () => {
     assert.match(r.message, /未知/);
   });
 
-  it("minimax disabled copy is not an isolated 通", async () => {
-    saveSettings({ MINIMAX_ENABLED: "false", MINIMAX_API_KEY: "" });
-    const r = await runProbe("minimax");
-    assert.equal(r.code, "disabled");
-    assert.equal(r.message.trim() === "通" || r.message.trim() === "不通", false);
-    assert.match(r.message, /未启用|模型列表|Key/);
+  it("keeps the saved MiniMax billing key when an old settings form is submitted", () => {
+    process.env.MINIMAX_API_KEY = "env-billing-key";
+    saveSettings({ WB_MAX_UPLOAD_MB: "150", MINIMAX_API_KEY: "stale-form-key" });
+    assert.equal(getSetting("WB_MAX_UPLOAD_MB"), "150");
+    assert.equal(getSetting("MINIMAX_API_KEY"), "saved-billing-key");
   });
 
-  // Value: protects=feishu probe returns feishu_credentials without credentials; fails_when=probeFeishu omits code field; why_new=message-only minimax test; seam=none; no_claim=none beyond protects
+  // Value: protects=feishu probe returns feishu_credentials without credentials; fails_when=probeFeishu omits code field; why_new=other probe tests do not cover missing Feishu credentials; seam=none; no_claim=none beyond protects
   it("feishu probe reports feishu_credentials when credentials missing", async () => {
     saveSettings({ FEISHU_APP_ID: "", FEISHU_APP_SECRET: "" });
     const r = await runProbe("feishu");
