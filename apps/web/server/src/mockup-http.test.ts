@@ -1008,10 +1008,11 @@ describe("mockup structure input http", () => {
     const raw = {
       schema: "packaging-structure/1",
       source: { adapter: "illustrator-stroke-proposal/1", adapter_version: "1.1.0", sha256: STRUCTURE_TEST_SHA },
-      vertices: Array.from({ length: 20_075 }, (_, index) => ({ id: `v-${index}`, x: index, y: 0 })),
+      vertices: Array.from({ length: 20_001 }, (_, index) => ({ id: `v-${index}`, x: index, y: 0 })),
+      edges: Array.from({ length: 16_001 }, (_, index) => ({ id: `e-${index}`, start: `v-${index}`, end: `v-${index + 1}`, assignment: "crease" })),
       validation: {
         status: "review_required",
-        errors: ["structure_proposal_requires_confirmation", "structure_limit_exceeded", "structure_face_mapping_incomplete"],
+        errors: ["structure_proposal_requires_confirmation", "structure_face_mapping_incomplete"],
       },
     };
     const exporterResult = {
@@ -1021,8 +1022,8 @@ describe("mockup structure input http", () => {
       structure_json: sidecar,
       layers: ["印刷", "刀版", "哑油"],
       proposal_mode: true,
-      proposal_path_count: 3367,
-      semantic_edge_count: 20_000,
+      proposal_path_count: 4000,
+      semantic_edge_count: 16_001,
       semantic_errors: raw.validation.errors,
     };
     writeFileSync(join(illustratorDir, "illustrator_input.json"), JSON.stringify({
@@ -1074,6 +1075,9 @@ describe("mockup structure input http", () => {
       },
     });
     try {
+      writeFileSync(sidecar, JSON.stringify({ ...raw, vertices: raw.vertices.slice(1) }));
+      assert.equal((await detail()).structure_input?.source_scan, undefined);
+      assert.equal((await submit()).status, 409);
       writeFileSync(sidecar, JSON.stringify({ ...raw, source: { ...raw.source, adapter_version: "1.2.0" } }));
       assert.equal((await detail()).structure_input?.source_scan, undefined);
       assert.equal((await submit()).status, 409);
@@ -1234,6 +1238,13 @@ describe("mockup structure input http", () => {
       assert.equal((await detail()).structure_input, undefined);
       assert.equal((await submit({ mode: "source" })).status, 409);
       writeFileSync(resultPath, JSON.stringify(exporterResult));
+      writeFileSync(sidecar, JSON.stringify({ ...structure, source: { ...structure.source, adapter_version: "1.2.0" } }));
+      assert.equal((await detail()).structure_input, undefined);
+      assert.equal((await submit({ mode: "source" })).status, 409);
+      writeFileSync(sidecar, "{malformed");
+      assert.equal((await detail()).structure_input, undefined);
+      assert.equal((await submit({ mode: "source" })).status, 409);
+      writeFileSync(sidecar, JSON.stringify(structure));
       const unsupported = await detail();
       assert.equal(unsupported.status, "unsupported");
       assert.equal(unsupported.structure_input?.source_scan, "available");

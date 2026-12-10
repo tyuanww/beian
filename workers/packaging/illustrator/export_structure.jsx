@@ -352,6 +352,7 @@ function proposalPreviewPath(item, artboardLeft, artboardTop) {
 
 var MAX_STRUCTURE_PATHS = 5000;
 var MAX_STRUCTURE_PATH_EDGES = 4096;
+var MAX_SEMANTIC_ANCESTORS = 256;
 var MAX_PROPOSAL_PREVIEW_PATHS = 5000;
 var MAX_PROPOSAL_PREVIEW_POINTS = 20000;
 var MAX_PROPOSAL_PREVIEW_PATHS_PER_LAYER = 512;
@@ -583,17 +584,9 @@ function hasCurve(currentPoint, nextPoint) {
         !samePoint(nextPoint.leftDirection, nextPoint.anchor);
 }
 
-function hasFactoryStrokeGeometry(item) {
-    var points = item.pathPoints;
-    var count = points ? points.length : 0;
-    if (count < 2) {
-        return false;
-    }
-    var segments = item.closed ? count : count - 1;
-    if (segments > MAX_STRUCTURE_PATH_EDGES) {
-        // Let the existing geometry limit reject an oversized source path.
-        return true;
-    }
+function hasFactoryStrokeGeometry(points, closed) {
+    var count = points.length;
+    var segments = closed ? count : count - 1;
     for (var index = 0; index < segments; index += 1) {
         var first = points[index];
         var next = points[(index + 1) % count];
@@ -604,10 +597,11 @@ function hasFactoryStrokeGeometry(item) {
     return false;
 }
 
-function factoryFillIsVisible(item) {
+function factoryItemVisibility(item) {
     // Inventory runs while top-level layers are temporarily hidden.
     try {
-        for (var current = item, depth = 0; current && depth < 32; current = current.parent, depth += 1) {
+        for (var current = item, depth = 0; current && depth < MAX_SEMANTIC_ANCESTORS;
+             current = current.parent, depth += 1) {
             if (current.typename === "Layer") {
                 return true;
             }
@@ -616,9 +610,9 @@ function factoryFillIsVisible(item) {
             }
         }
     } catch (error) {
-        return false;
+        return null;
     }
-    return false;
+    return null;
 }
 
 function usesRegistrationSpot(item, property) {
@@ -635,7 +629,8 @@ function usesRegistrationSpot(item, property) {
 }
 
 function factoryProductionMark(item) {
-    for (var current = item, depth = 0; current && depth < 32; current = current.parent, depth += 1) {
+    for (var current = item, depth = 0; current && depth < MAX_SEMANTIC_ANCESTORS;
+         current = current.parent, depth += 1) {
         if (current.typename === "Layer" || current.typename === "Document") {
             break;
         }
@@ -852,7 +847,7 @@ function unlockSemanticAncestors(item, lockStates, issues) {
     var chain = [];
     var current = item;
     var depth = 0;
-    while (current !== null && current !== undefined && depth < 256) {
+    while (current !== null && current !== undefined && depth < MAX_SEMANTIC_ANCESTORS) {
         var typeName = semanticNodeType(current);
         if (typeName === "Document") {
             break;
@@ -865,7 +860,7 @@ function unlockSemanticAncestors(item, lockStates, issues) {
         current = readSemanticParent(current, issues);
         depth += 1;
     }
-    if (depth >= 256) {
+    if (depth >= MAX_SEMANTIC_ANCESTORS) {
         issues.push("ancestor_depth_exceeded");
     }
     for (var index = chain.length - 1; index >= 0; index -= 1) {
@@ -978,7 +973,7 @@ function withHiddenSemanticItems(items, callback) {
 function isOnHiddenLayer(item) {
     try {
         var layer = item.layer;
-        for (var depth = 0; layer && layer.typename === "Layer" && depth < 256; depth += 1) {
+        for (var depth = 0; layer && layer.typename === "Layer" && depth < MAX_SEMANTIC_ANCESTORS; depth += 1) {
             if (layer.visible === false) {
                 return true;
             }
@@ -1925,6 +1920,9 @@ try {
         }
     }
     function retainFactoryExclusion(key, item) {
+        if (factoryItemVisibility(item) === false) {
+            return;
+        }
         var exclusions = factoryExclusionsByLayer[key] || [];
         factoryExclusionsByLayer[key] = exclusions;
         if (exclusions.length <= MAX_STRUCTURE_PATHS && findSemanticAncestor(exclusions, item) < 0) {
@@ -1982,15 +1980,20 @@ try {
                     fills: [],
                     selected: configuredProposalLayer(item, config),
                     hasStroke: false,
-                    hasArtwork: false
+                    hasArtwork: false,
+                    artworkVisibilityUnverified: false
                 };
                 factoryPathsByLayer[factoryKey] = factoryPaths;
             }
             if (item.filled) {
                 // Legacy fill-only knife boards still need a proposal. Defer
                 // fills until we know this layer does not have outlined cuts.
-                if (!factoryPaths.hasArtwork && factoryFillIsVisible(item)) {
-                    factoryPaths.hasArtwork = true;
+                if (!factoryPaths.hasArtwork) {
+                    var visibility = factoryItemVisibility(item);
+                    factoryPaths.hasArtwork = visibility === true;
+                    if (visibility === null) {
+                        factoryPaths.artworkVisibilityUnverified = true;
+                    }
                 }
                 var fillLimit = factoryPaths.selected ? MAX_STRUCTURE_PATHS : MAX_PROPOSAL_PREVIEW_PATHS_PER_LAYER;
                 if (!factoryPaths.hasStroke && factoryPaths.fills.length <= fillLimit) {
@@ -2001,7 +2004,12 @@ try {
             if (factoryPaths.selected && proposalRecords.length > MAX_STRUCTURE_PATHS) {
                 return;
             }
-            if (!hasFactoryStrokeGeometry(item)) {
+            var strokePoints = item.pathPoints;
+            // Illustrator stray points have no segment to paint or export.
+            if (!strokePoints || strokePoints.length < 2) {
+                return;
+            }
+            if (!hasFactoryStrokeGeometry(strokePoints, item.closed)) {
                 if (factoryPaths.selected) {
                     retainFactoryExclusion(factoryKey, item);
                 }
@@ -2125,6 +2133,10 @@ try {
                     continue;
                 }
                 var layerPaths = factoryPathsByLayer[proposalLayerKey(knifeLayer) || printKnife];
+                if (layerPaths && layerPaths.hasExportedStroke && !layerPaths.hasArtwork &&
+                    layerPaths.artworkVisibilityUnverified) {
+                    throw new Error("Cannot hide semantic object path: factory artwork visibility not verified");
+                }
                 if (layerPaths && layerPaths.hasExportedStroke && layerPaths.hasArtwork) {
                     // Reveal the original layer in place to preserve z-order.
                     // The same structural strokes are removed from the PDF below.

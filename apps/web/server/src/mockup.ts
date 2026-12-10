@@ -1218,6 +1218,22 @@ type StructureSourceScan =
   | { state: "available"; sourceHash: string }
   | { state: "attempted" | "unavailable" };
 
+function isLegacyKnifeGraph(graph: unknown, sourceHash: string): graph is {
+  vertices: unknown[];
+  edges: unknown[];
+  validation: { errors: unknown[] };
+} {
+  return isRecord(graph) && graph.schema === "packaging-structure/1" && isRecord(graph.source)
+    && graph.source.adapter === "illustrator-stroke-proposal/1" && graph.source.adapter_version === "1.1.0"
+    && graph.source.sha256 === sourceHash && isRecord(graph.validation)
+    && Array.isArray(graph.validation.errors) && Array.isArray(graph.vertices) && Array.isArray(graph.edges);
+}
+
+function isLegacyKnifePathOverflow(graph: unknown, sourceHash: string): boolean {
+  return isLegacyKnifeGraph(graph, sourceHash) && graph.vertices.length === 0 && graph.edges.length === 0
+    && graph.validation.errors.includes("structure_limit_exceeded");
+}
+
 function canRescanLegacyKnifeExport(
   job: MockupJob,
   resolution: StructureResolution | undefined,
@@ -1241,24 +1257,20 @@ function canRescanLegacyKnifeExport(
     || !Array.isArray(input.proposal_layers) || input.proposal_layers.length !== 0
     || !isRecord(input.semantic_assignments) || Object.keys(input.semantic_assignments).length
     || result.attempt_id !== input.attempt_id || result.source_ai !== input.source_ai || result.structure_json !== input.structure_json
-    || result.success !== true || result.proposal_mode !== true || !Array.isArray(result.layers)
-    || !Array.isArray(result.semantic_errors) || !result.semantic_errors.includes(job.structure_code)) return false;
+    || result.success !== true || result.proposal_mode !== true || !Array.isArray(result.layers)) return false;
   // The exporter chose from the full top-level inventory. The candidate menu can omit names.
   const knifeLayers = result.layers.filter(name => name === "刀版" || name === "刀线");
   if (knifeLayers.length !== 1) return false;
 
-  const graph: unknown = resolution.structure ?? readStructureArtifact(job, sidecarPath);
-  if (!isRecord(graph) || graph.schema !== "packaging-structure/1" || !isRecord(graph.source)
-    || graph.source.adapter !== "illustrator-stroke-proposal/1" || graph.source.adapter_version !== "1.1.0"
-    || graph.source.sha256 !== sourceHash || !isRecord(graph.validation)
-    || !Array.isArray(graph.validation.errors) || !graph.validation.errors.includes(job.structure_code)
-    || !Array.isArray(graph.vertices)) return false;
+  const raw = readStructureArtifact(job, sidecarPath);
   if (job.structure_status === "unsupported") {
-    return graph.vertices.length === 0 && Array.isArray(graph.edges) && graph.edges.length === 0
-      && typeof result.proposal_path_count === "number" && Number.isSafeInteger(result.proposal_path_count)
-      && result.proposal_path_count > LEGACY_KNIFE_PATH_LIMIT;
+    return typeof result.proposal_path_count === "number" && Number.isSafeInteger(result.proposal_path_count)
+      && result.proposal_path_count > LEGACY_KNIFE_PATH_LIMIT
+      && Array.isArray(result.semantic_errors) && result.semantic_errors.includes(job.structure_code)
+      && isLegacyKnifePathOverflow(raw, sourceHash) && isLegacyKnifePathOverflow(resolution.structure, sourceHash);
   }
-  return !resolution.structure && graph.vertices.length > LEGACY_KNIFE_VERTEX_LIMIT;
+  // The decoder capped vertices even when the Illustrator export stayed within its edge and path limits.
+  return !resolution.structure && isLegacyKnifeGraph(raw, sourceHash) && raw.vertices.length > LEGACY_KNIFE_VERTEX_LIMIT;
 }
 
 function structureSourceScan(job: MockupJob, resolution: StructureResolution | undefined): StructureSourceScan | undefined {

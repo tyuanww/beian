@@ -16,7 +16,7 @@
     }
   ],
   "pytest": {
-    "min_tests": 1511,
+    "min_tests": 1517,
     "max_deselected": 10,
     "allowed_skips": [
       {

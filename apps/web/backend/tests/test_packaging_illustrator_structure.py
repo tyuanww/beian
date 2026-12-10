@@ -1517,6 +1517,7 @@ process.stdout.write(JSON.stringify(filledKnife));
 def _run_factory_knife_export(
     fill_count, with_stroke, explicit="", *, print_layer="刀版", knife_visible=True, reject_hide=False, nested=False,
     stroke_count=1, stroke_points=None, artwork_group=None, production_items=False,
+    artwork_group_depth=1, extra_stroke_anchors=0, extra_strokes_hidden=False,
 ):
     source = EXPORTER.read_text(encoding="utf-8")
     program = (
@@ -1526,6 +1527,8 @@ def _run_factory_knife_export(
         f"var rejectHide = {json.dumps(reject_hide)}; var nested = {json.dumps(nested)};"
         f"var strokeCount = {stroke_count}; var strokePoints = {json.dumps(stroke_points)};"
         f"var artworkGroup = {json.dumps(artwork_group)}; var productionItems = {json.dumps(production_items)};"
+        f"var artworkGroupDepth = {artwork_group_depth}; var extraStrokeAnchors = {extra_stroke_anchors};"
+        f"var extraStrokesHidden = {json.dumps(extra_strokes_hidden)};"
     ) + r"""
 var config = {
     source_sha256: "a".repeat(64),
@@ -1553,6 +1556,7 @@ var documentFixture = {
             function walk(items) {
                 items.forEach(function (item) {
                     if (item.hidden || item.opacity === 0 || item.guides || item.clipping) return;
+                    if (item.stroked && !item.filled && item.pathPoints.length < 2) return;
                     if (item.pageItems) walk(item.pageItems);
                     else printItems.push(item.fixtureRole || item.typename);
                 });
@@ -1587,12 +1591,13 @@ function filledPath(note, parent) {
     return item;
 }
 var fillParent = knife;
-if (artworkGroup) {
-    fillParent = {
-        typename: "GroupItem", layer: knife, parent: knife, pageItems: [],
+for (var depth = 0; artworkGroup && depth < artworkGroupDepth; depth += 1) {
+    var group = {
+        typename: "GroupItem", layer: knife, parent: fillParent, pageItems: [],
         hidden: artworkGroup === "hidden", opacity: artworkGroup === "transparent" ? 0 : 100
     };
-    knife.pageItems.push(fillParent);
+    fillParent.pageItems.push(group);
+    fillParent = group;
 }
 for (var fill = 0; fill < fillCount; fill += 1) {
     fillParent.pageItems.push(filledPath("", fillParent));
@@ -1612,6 +1617,13 @@ for (var index = 0; withStroke && index < strokeCount; index += 1) {
         });
     }
     knife.pageItems.push(stroke);
+}
+for (var index = 0; extraStrokeAnchors && index < 5001; index += 1) {
+    var anchor = [10, 80];
+    knife.pageItems.push({
+        typename: "PathItem", layer: knife, parent: knife, stroked: true, hidden: extraStrokesHidden,
+        pathPoints: Array(extraStrokeAnchors).fill({anchor: anchor, leftDirection: anchor, rightDirection: anchor})
+    });
 }
 if (explicit === "geometry" || explicit === "late-cut") {
     knife.pageItems.push(filledPath("packaging:cut"));
@@ -1738,7 +1750,8 @@ def test_default_print_does_not_reveal_unselected_nested_knife_artwork():
     assert payload["printItems"] == ["print"]
 
 
-@pytest.mark.parametrize("points", [[[0, 80]], [[0, 80], [0, 80]]], ids=["single-anchor", "identical-anchors"])
+@pytest.mark.parametrize("points", [[[0, 80]], [[0, 80]] * 2, [[0, 80]] * 4098],
+                         ids=["single-anchor", "identical-anchors", "identical-over-edge-limit"])
 def test_stray_stroke_does_not_disable_filled_knife(points):
     payload = _run_factory_knife_export(1, True, stroke_points=points)
     result = payload["result"]
@@ -1768,12 +1781,38 @@ def test_oversized_stroke_does_not_fall_back_to_fill():
     assert payload["fillPointReads"] == 0
 
 
-@pytest.mark.parametrize("artwork_group", ["hidden", "transparent", "visible"])
-def test_mixed_knife_artwork_requires_visible_ancestor_groups(artwork_group):
-    payload = _run_factory_knife_export(1, True, print_layer="印刷", artwork_group=artwork_group)
+@pytest.mark.parametrize(("artwork_group", "depth"), [
+    ("hidden", 1), ("transparent", 1), ("visible", 1), ("visible", 32),
+])
+def test_mixed_knife_artwork_requires_visible_ancestor_groups(artwork_group, depth):
+    payload = _run_factory_knife_export(1, True, print_layer="印刷", artwork_group=artwork_group, artwork_group_depth=depth)
     assert payload["result"]["success"], payload["result"].get("error")
     expected = ["TextFrame", "PathItem", "print"] if artwork_group == "visible" else ["print"]
     assert payload["printItems"] == expected
+
+
+def test_mixed_knife_print_cannot_assume_artwork_hidden_beyond_ancestor_budget():
+    payload = _run_factory_knife_export(1, True, print_layer="印刷", artwork_group="visible", artwork_group_depth=257)
+    assert not payload["result"]["success"]
+    assert "Cannot hide semantic object path:" in payload["result"]["error"]
+    assert "printItems" not in payload
+
+
+@pytest.mark.parametrize(("anchors", "hidden", "succeeds"), [
+    (1, False, True), (2, True, True), (2, False, False),
+], ids=["empty-strokes", "hidden-strokes", "visible-caps"])
+def test_mixed_knife_print_bounds_only_renderable_exclusions(anchors, hidden, succeeds):
+    payload = _run_factory_knife_export(
+        1, True, print_layer="印刷", extra_stroke_anchors=anchors, extra_strokes_hidden=hidden,
+    )
+    result = payload["result"]
+    assert result["semantic_edge_count"] == 1
+    assert result["success"] is succeeds
+    if succeeds:
+        assert payload["printItems"] == ["TextFrame", "PathItem", "print"]
+    else:
+        assert "Cannot hide semantic object path:" in result["error"]
+        assert "printItems" not in payload
 
 
 @pytest.mark.parametrize(("fills", "with_stroke"), [(1, False), (1, True), (0, True)])
