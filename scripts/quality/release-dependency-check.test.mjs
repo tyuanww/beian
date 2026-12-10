@@ -17,7 +17,11 @@ test("release ignores an engine-incompatible optional branch and detects applica
     writeFileSync(filename, JSON.stringify(data));
   };
   const git = (...args) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8" });
-  const options = { optionalDependencies: { fallback: "1.0.0", eligible: "1.0.0", child: "1.0.0" } };
+  const engine = {
+    version: "1.0.0",
+    dependencies: { runtime: "1.0.0" },
+    optionalDependencies: { fallback: "1.0.0", eligible: "1.0.0" },
+  };
   const manifest = {
     dependencies: { engine: "1.0.0", required: "1.0.0" },
     devDependencies: { buildTool: "1.0.0" },
@@ -27,9 +31,16 @@ test("release ignores an engine-incompatible optional branch and detects applica
   write("apps/web/server/package.json", {});
   write("package-lock.json", { packages: {
     "": manifest,
-    "node_modules/engine": { version: "1.0.0", ...options },
-    "node_modules/fallback": { version: "1.0.0", optional: true, engines: { node: ">=999" } },
+    "node_modules/engine": engine,
+    "node_modules/engine/node_modules/runtime": { version: "1.0.0", optional: true },
+    "node_modules/fallback": {
+      version: "1.0.0",
+      optional: true,
+      engines: { node: ">=999" },
+      dependencies: { child: "1.0.0", runtime: "1.0.0" },
+    },
     "node_modules/fallback/node_modules/child": { version: "1.0.0", optional: true },
+    "node_modules/runtime": { version: "1.0.0", optional: true },
     "node_modules/eligible": { version: "1.0.0", optional: true, engines: { node: ">=20" } },
     "node_modules/required": { version: "1.0.0" },
     "node_modules/buildTool": { version: "1.0.0", devOptional: true, engines: { node: ">=999" } },
@@ -39,7 +50,6 @@ test("release ignores an engine-incompatible optional branch and detects applica
   git("add", "package.json", "package-lock.json", "apps/web/ui/package.json", "apps/web/server/package.json");
   git("-c", "user.name=Release test", "-c", "user.email=release-test@example.invalid", "commit", "-qm", "Fixture");
 
-  const engine = { version: "1.0.0", ...options };
   const stagedSemver = { version: "1.0.0", main: "index.js" };
   const installed = { "node_modules/engine": engine, "node_modules/semver": stagedSemver };
   write("node_modules/engine/package.json", engine);
@@ -50,10 +60,15 @@ test("release ignores an engine-incompatible optional branch and detects applica
   assert.equal(rejected.status, 1);
   assert.match(rejected.stderr, /missing:node_modules\/eligible.*missing:node_modules\/required/);
   assert.match(rejected.stderr, /missing:node_modules\/buildTool/);
-  assert.doesNotMatch(rejected.stderr, /fallback|staged semver executed/);
+  assert.match(rejected.stderr, /missing:node_modules\/engine\/node_modules\/runtime/);
+  assert.doesNotMatch(rejected.stderr, /missing:node_modules\/runtime|fallback|staged semver executed/);
 
-  for (const name of ["eligible", "required", "buildTool"]) {
-    const rel = `node_modules/${name}`;
+  for (const rel of [
+    "node_modules/eligible",
+    "node_modules/required",
+    "node_modules/buildTool",
+    "node_modules/engine/node_modules/runtime",
+  ]) {
     installed[rel] = { version: "1.0.0" };
     write(`${rel}/package.json`, installed[rel]);
   }

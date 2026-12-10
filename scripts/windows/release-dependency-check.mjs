@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, posix, resolve } from "node:path";
 
 const MANIFEST_PATHS = [
   "package.json",
@@ -105,28 +105,30 @@ function isInstalledPackagePath(path) {
   return path.startsWith("node_modules/") || path.includes("/node_modules/");
 }
 
-function packageNameFromPath(path) {
-  const index = path.lastIndexOf("node_modules/");
-  return path.slice(index + "node_modules/".length);
+function dependencyPath(entries, importer, name) {
+  for (let directory = importer || "."; ; directory = posix.dirname(directory)) {
+    if (posix.basename(directory) !== "node_modules") {
+      const candidate = posix.join(directory, "node_modules", name);
+      if (Object.hasOwn(entries, candidate)) return candidate;
+    }
+    if (directory === "." || directory === "/") return undefined;
+  }
 }
 
-// Names that an installed package (or a workspace manifest) asks for. An optional
-// lock entry nobody installed asks for was skipped together with its platform-only
-// parent (e.g. @img/sharp-wasm32 -> @emnapi/runtime -> tslib) and may be absent.
-function requestedNames(expected, installed) {
-  const names = new Set();
-  const collect = (entry) => {
-    for (const key of ["dependencies", "optionalDependencies"]) {
-      for (const name of Object.keys(entry?.[key] ?? {})) names.add(name);
-    }
-  };
+// A nested copy can satisfy an installed importer even when a skipped optional
+// branch is the only importer of a hoisted copy with the same name.
+function requestedPaths(expected, installed) {
+  const paths = new Set();
   for (const [path, entry] of Object.entries(expected)) {
-    if (!isInstalledPackagePath(path)) collect(entry);
+    if (isInstalledPackagePath(path) && !Object.hasOwn(installed, path)) continue;
+    for (const key of ["dependencies", "optionalDependencies"]) {
+      for (const name of Object.keys(entry[key] ?? {})) {
+        const dependency = dependencyPath(expected, path, name);
+        if (dependency) paths.add(dependency);
+      }
+    }
   }
-  for (const [path, entry] of Object.entries(installed)) {
-    if (isInstalledPackagePath(path)) collect(entry);
-  }
-  return names;
+  return paths;
 }
 
 function bundledNpmSemver() {
@@ -144,7 +146,7 @@ function expectedMissingPackage(path, entry, installed, requested, satisfies) {
   const parent = parentIndex < 0 ? "" : path.slice(0, parentIndex);
   if (isInstalledPackagePath(parent) && !installed[parent]) return false;
   if (entry.optional !== true) return true;
-  return requested.has(packageNameFromPath(path)) &&
+  return requested.has(path) &&
     (!entry.engines?.node || satisfies(process.version, entry.engines.node, { includePrerelease: true }));
 }
 
@@ -161,7 +163,7 @@ function installedProblems(directoryInput, rootInput, revisionInput) {
   const expected = lock.packages ?? {};
   const installed = hidden.packages ?? {};
   const problems = [];
-  const requested = requestedNames(expected, installed);
+  const requested = requestedPaths(expected, installed);
   let compareEngine;
   const satisfies = (...args) => (compareEngine ??= bundledNpmSemver())(...args);
   for (const [path, entry] of Object.entries(expected)) {
