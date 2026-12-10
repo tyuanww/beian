@@ -464,7 +464,7 @@ export function StructureConfirmPanel({ job, canConfirmStructure, canAdmin = fal
           type="warning"
           showIcon
           title={canAdmin ? "需要重新识别结构" : "生成失败"}
-          description={canAdmin
+          description={canAdmin && job.structure_code !== "structure_face_mapping_incomplete"
             ? "线稿还不能形成完整六面。请补齐刀线后重新上传。"
             : issue}
         />
@@ -472,6 +472,9 @@ export function StructureConfirmPanel({ job, canConfirmStructure, canAdmin = fal
     );
   }
 
+  if (job.display_status === "mockup_failed") {
+    return <Alert type="warning" showIcon title="正面暂不可确认" description="请重新识别结构，或上传完整原稿后再打样。" />;
+  }
   return (
     <FrontConfirmPanel
       job={job}

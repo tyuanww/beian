@@ -12,6 +12,7 @@ const STEPS: Record<WaitKind, string[]> = {
 
 type Props = {
   kind: WaitKind;
+  title?: string;
   activeSteps?: number;
   queueAhead?: number;
   stage?: string;
@@ -24,6 +25,7 @@ type Props = {
 
 export function WaitCard({
   kind,
+  title,
   activeSteps,
   queueAhead,
   stage,
@@ -54,6 +56,7 @@ export function WaitCard({
   const steps = STEPS[kind];
   const copy = waitCardCopy({
     kind,
+    title,
     job_status: jobStatus,
     job_stage_label: stageLabel,
     job_eta_s: etaS,
@@ -64,7 +67,7 @@ export function WaitCard({
   return (
     <div className="wait-wrap">
       <div className="wait-card" role="status" aria-live="polite">
-        <WaitLoader kind={kind} />
+        <WaitLoader kind={kind} title={copy.title} />
         <h2 className="wait-title">{copy.title}</h2>
         <p className="wait-eta">{copy.eta}</p>
         <p className="wait-hint">{hint ?? copy.hint}</p>

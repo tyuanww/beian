@@ -31,6 +31,7 @@ export type DeskCardRow = {
   live?: string | null;
   error?: string | null;
   progress?: number;
+  showStatusWithProgress?: boolean;
   /** 后端 job_status=queued：紧凑卡不显示 0%，只写排队与前面单数。 */
   queued?: boolean;
 };
@@ -46,10 +47,11 @@ export function deskCardState(row: DeskCardRow): string {
     const ahead = (row.live || "").trim();
     return ahead ? `${DESK_QUEUED} · ${ahead}` : DESK_QUEUED;
   }
-  const primary = row.progress == null ? row.statusText : `${Math.round(row.progress)}%`;
+  const progress = row.progress == null ? null : `${Math.round(row.progress)}%`;
+  const primary = progress && row.showStatusWithProgress ? `${row.statusText} · ${progress}` : progress ?? row.statusText;
   const live = (row.live || "").trim();
   if (!live) return primary;
   const compactLive = live.split(" · ", 1)[0]?.trim();
-  if (!compactLive || compactLive === primary) return primary;
+  if (!compactLive || compactLive === row.statusText || compactLive === primary) return primary;
   return `${primary} · ${compactLive}`;
 }

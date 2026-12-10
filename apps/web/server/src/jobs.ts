@@ -1,3 +1,4 @@
+import { PUBLIC_JOB_STAGE as STAGE_LABEL } from "./jobDisplayStatus.js";
 import { nativeRequest, prepareNativeRun, prepareNativeRequests, nativeBlocksOcr, nativeQueue, nativePublic, recoverNativeRequests, nativeDirectory, startNative } from "./nativeTextJobs.js";
 import { rewriteLegacyHits } from "./legacyCopy.js";
 import { withHitText } from "./hitText.js";
@@ -49,7 +50,7 @@ import {
   stampAutoConfirmed,
   structureConfirmationActive,
   uniqueConfirmableAnchor,
-  verifiedMockupPng,
+  flatPouchFaceImagesReady,
   type FlatPouchFace,
   type FlatPouchFaceCount,
   type MockupJob,
@@ -135,23 +136,6 @@ import {
   recoverCompressionJobs,
   retryCompressionBatch,
 } from "./compressionRuntime.js";
-
-const STAGE_LABEL: Record<string, string> = {
-  structure: "正在出图",
-  illustrator_opening: "打开稿件",
-  illustrator_inventory: "盘点图层",
-  illustrator_saving_full_pdf: "保存整页 PDF",
-  illustrator_saving_artwork_pdf: "保存印刷 PDF",
-  illustrator_writing_result: "写出结构",
-  illustrator_closing: "关闭文档",
-  render_pdf: "出图",
-  ingest: "识稿",
-  layout: "分区",
-  ocr: "认字",
-  match: "对照",
-  blender: "打样",
-  export: "导出",
-};
 
 const MERGE_ALLOW = new Set([
   "hits",
@@ -3120,7 +3104,7 @@ function claimAi(job: MockupJob): void {
   job.job_started_at = nowIso();
   const structure = needsStructure(job);
   job.job_stage = structure ? "structure" : "illustrator";
-  job.job_stage_label = structure ? STAGE_LABEL.structure : "转图";
+  job.job_stage_label = STAGE_LABEL[job.job_stage];
   if (structure) delete job.job_eta_s;
   else job.job_eta_s = 60;
   job.job_error = undefined;
@@ -3253,8 +3237,6 @@ function finishStructure(id: string, startedAt: string, result: RunPythonResult)
       && job.structure_code === "structure_face_mapping_incomplete"
       && uniqueConfirmableAnchor(job)
     ) {
-      job.status = "queued";
-      job.job_status = "running";
       job.job_stage = "structure";
       job.job_stage_label = STAGE_LABEL.structure;
       saveMockup(job);
@@ -3355,8 +3337,7 @@ export function confirmFlatPouchFront(id: string, face: FlatPouchFace): MockupJo
   if (!awaitingFlatPouchFront(job)) {
     throw Object.assign(new Error("这单当前没有待确认的袋片正面"), { status: 409 });
   }
-  const faces = flatPouchFaceNames(2).map(name => fileOf(job, `read_${name}`));
-  if (!mockupStructureArtworkPreviewPath(job) || faces.some(file => !verifiedMockupPng(job.id, file?.path))) {
+  if (!mockupStructureArtworkPreviewPath(job) || !flatPouchFaceImagesReady(job)) {
     throw Object.assign(new Error("袋片预览缺失或损坏，请刷新后重试"), { status: 409 });
   }
   job.flat_pouch_front_face = face;

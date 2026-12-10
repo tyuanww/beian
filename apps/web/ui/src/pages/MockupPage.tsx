@@ -16,12 +16,13 @@ import { UploadWell } from "../chrome/UploadWell";
 import { useAppearance } from "../chrome/AppearanceRoot";
 import { buildTheme } from "../theme";
 import { WaitCard } from "../chrome/WaitCard";
-import { mockupFailReason, mockupFailTag } from "./mockupError";
+import { mockupFailReason } from "./mockupError";
 import { AdminRotateFront, StructureConfirmPanel } from "./StructureConfirmPanel";
 import { RenderVersions } from "./RenderVersions";
 import { creatorLabel, NAV_LABEL, UPLOAD_WAITING_COPY } from "../copy/labels";
-import { structureIssueCopy, structureStatusLabel } from "./mockupStructure";
-import { liveJobLine, mockupBoardProgress, shouldShowWaitCard } from "./waitCard";
+import { structureIssueCopy } from "./mockupStructure";
+import { liveJobLine, mockupBoardProgress } from "./waitCard";
+import { MOCKUP_DISPLAY_STATES, mockupDisplayStatus } from "../../../server/src/jobDisplayStatus.js";
 import { stemFromFilename } from "./stemName";
 import {
   HUD_MS, FULL_UPGRADE_NOTICE, STUDIO_DOWNLOAD_PREPARING,
@@ -112,27 +113,8 @@ type DeskProps = {
 type JobProps = { jobId: string; onBack: () => void };
 type Layout = "board" | "table";
 
-function mockLabel(row: MockupJob) {
-  if (row.status === "done") return { text: "已完成", color: "success" as const };
-  if (row.structure_status === "review_required") {
-    return row.structure_code === "structure_face_mapping_incomplete"
-      ? { text: "待选正面", color: "warning" as const }
-      : { text: "生成失败", color: "error" as const };
-  }
-  if (row.structure_status === "unsupported") return { text: "暂不支持", color: "error" as const };
-  if (row.status === "failed") return { text: mockupFailTag(), color: "error" as const };
-  if (row.status === "queued" || row.status === "running") return { text: "生成中", color: "processing" as const };
-  return { text: row.status, color: "default" as const };
-}
-
-function mockCol(row: MockupJob): "running" | "failed" | "done" {
-  if (row.status === "done") return "done";
-  if (row.status === "failed" || row.status === "unsupported" || row.job_status === "failed") return "failed";
-  if (row.structure_status === "unsupported") return "failed";
-  if (row.structure_status === "review_required" && row.structure_code !== "structure_face_mapping_incomplete") {
-    return "failed";
-  }
-  return "running";
+function mockStatus(row: MockupJob) {
+  return MOCKUP_DISPLAY_STATES[row.display_status ?? mockupDisplayStatus(row)];
 }
 
 function mockTitle(row: MockupJob) {
@@ -208,7 +190,9 @@ export function MockupDesk({
 }
 
 function toMockCard(row: MockupJob): DeskCardRow {
-  const s = mockLabel(row);
+  const key = row.display_status ?? mockupDisplayStatus(row);
+  const s = MOCKUP_DISPLAY_STATES[key];
+  const queued = key === "mockup_queued";
   return {
     id: row.id,
     title: mockTitle(row),
@@ -216,9 +200,12 @@ function toMockCard(row: MockupJob): DeskCardRow {
     statusColor: s.color,
     actor: creatorLabel(row.owner),
     at: row.job_started_at || row.created_at,
-    progress: mockupBoardProgress(row),
-    queued: row.job_status === "queued",
-    live: liveJobLine({ ...row, kind: "mockup" }),
+    progress: s.group === "running" ? mockupBoardProgress(row) : undefined,
+    showStatusWithProgress: true,
+    queued,
+    live: s.group === "running"
+      ? liveJobLine({ ...row, job_status: queued ? "queued" : "running", kind: "mockup" })
+      : null,
     error:
       row.structure_status === "review_required"
         ? structureIssueCopy(row)
@@ -284,7 +271,7 @@ export function MockupPage({
     };
   }, [canCreate, reload]);
 
-  const boardLive = rows.some((row) => row.job_status === "queued" || row.job_status === "running");
+  const boardLive = rows.some((row) => mockStatus(row).group === "running");
   useEffect(() => {
     if (!boardLive) return;
     const id = window.setInterval(() => {
@@ -339,9 +326,10 @@ export function MockupPage({
   const pendingByKey = useMemo(() => new Map(pendingItems.map((item) => [item.key, item])), [pendingItems]);
   const board = useMemo(
     () => ({
-      running: filteredRows.filter((row) => mockCol(row) === "running"),
-      failed: filteredRows.filter((row) => mockCol(row) === "failed"),
-      done: filteredRows.filter((row) => mockCol(row) === "done"),
+      running: filteredRows.filter((row) => mockStatus(row).group === "running"),
+      waiting: filteredRows.filter((row) => mockStatus(row).group === "waiting"),
+      failed: filteredRows.filter((row) => mockStatus(row).group === "failed"),
+      done: filteredRows.filter((row) => mockStatus(row).group === "done"),
     }),
     [filteredRows],
   );
@@ -491,13 +479,14 @@ export function MockupPage({
           </Empty>
         </div>
       ) : layout === "board" ? (
-        <div className="review-board">
+        <div className="review-board is-four">
           <DeskCol
             title="生成中"
             hint="正在上传或生成。"
             rows={[...pendingCards, ...board.running.map(toMockCard)]}
             onOpen={openCard}
           />
+          <DeskCol title={MOCKUP_DISPLAY_STATES.mockup_awaiting_front.text} hint="选择包装正面后继续。" rows={board.waiting.map(toMockCard)} onOpen={onOpenJob} />
           <DeskCol title="生成失败" hint="打开查看原因。" rows={board.failed.map(toMockCard)} onOpen={onOpenJob} />
           <DeskCol title="已完成" hint="打开查看结果。" rows={board.done.map(toMockCard)} onOpen={onOpenJob} />
         </div>
@@ -845,7 +834,7 @@ export function MockupJobPage({
   const fullUpgradeHud = useRef<string | null>(null);
   const lastGlbFs = useRef(false);
   const seededJobId = useRef(jobId);
-  const waiting = Boolean(job) && shouldShowWaitCard(job);
+  const waiting = Boolean(job && mockStatus(job).group === "running");
   const repairPending = job?.print_faces_repair?.status === "queued" || job?.print_faces_repair?.status === "running";
   const unfoldedPending = job?.unfolded_print?.status === "queued" || job?.unfolded_print?.status === "running";
   const generation=job?.current_render_generation_id || job?.studio_relit_at || job?.job_finished_at || job?.created_at || "";
@@ -1000,7 +989,7 @@ export function MockupJobPage({
             else if (next.print_faces_repair?.status === "succeeded") notice("印刷面已生成");
             return;
           }
-          if (shouldShowWaitCard(next)) return;
+          if (mockStatus(next).group === "running") return;
           const key = `${next.id}:${next.status}`;
           if (announced.current === key) return;
           announced.current = key;
@@ -1054,13 +1043,14 @@ export function MockupJobPage({
     );
   }
 
+  const display = mockStatus(job);
   if (waiting) {
     return (
       <section className="mockup-sheet">
         <header className="page-head">
           <div>
             <h1 className="page-title">{mockTitle(job)}</h1>
-            <p className="page-lead">正在生成，可离开页面。</p>
+            <p className="page-lead">可以离开页面，稍后回来看进度。</p>
           </div>
           <div className="mockup-sheet-head-actions">
             {canCreate ? (
@@ -1075,7 +1065,8 @@ export function MockupJobPage({
         </header>
         <WaitCard
           kind="mockup"
-          jobStatus={job.job_status || (job.status === "queued" || job.status === "running" ? job.status : "queued")}
+          title={display.text}
+          jobStatus={(job.display_status ?? mockupDisplayStatus(job)) === "mockup_queued" ? "queued" : "running"}
           queueAhead={job.queue_ahead}
           stage={job.job_stage}
           stageLabel={job.job_stage_label}
@@ -1085,24 +1076,21 @@ export function MockupJobPage({
     );
   }
 
-  const flatFrontPending = job.status === "review_required" && job.flat_pouch_faces === 2;
   const input = job.structure_input;
   const recoveringStructure = input?.source_scan
     || (job.structure_code === "structure_semantics_missing" && input?.selected_ids.length);
-  if (flatFrontPending || job.structure_status === "review_required" || job.structure_status === "unsupported") {
+  if (job.status === "review_required" || job.status === "unsupported" || display.group === "waiting") {
     return (
       <section className="mockup-sheet is-structure-confirm">
         <header className="page-head">
           <div>
             <h1 className="page-title">{mockTitle(job)}</h1>
-            <p className="page-lead">
-              {flatFrontPending ? "待选正面。" : canAdmin && input?.proposal_layers.length && !recoveringStructure
-                && !(job.structure_preview?.net_proposals || []).length
-                ? "请选择刀线所在图层。"
-                : job.structure_status === "review_required" && (job.structure_preview?.net_proposals || []).length
-                  ? "点选印有品名的一面。"
-                  : `${structureStatusLabel(job) || "这份稿现在无法生成"}。`}
-            </p>
+            <Tag color={display.color}>{display.text}</Tag>
+            {display.group === "waiting"
+              ? <p className="page-lead">点选印有品名的一面。</p>
+              : canAdmin && input?.proposal_layers.length && !recoveringStructure
+                ? <p className="page-lead">请选择刀线所在图层。</p>
+                : null}
           </div>
           <Button onClick={onBack}>
             返回 3D 打样
@@ -1158,6 +1146,7 @@ export function MockupJobPage({
       <header className="page-head">
         <div>
           <h1 className="page-title">{mockTitle(job)}</h1>
+          <Tag color={display.color}>{display.text}</Tag>
         </div>
         <div className="mockup-sheet-head-actions">
           {showStudio ? <Button

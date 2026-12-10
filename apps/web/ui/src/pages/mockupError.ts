@@ -2,13 +2,9 @@ import { customerCopy } from "./customerCopy";
 
 /** 生成失败给人看。不要把路径和实现名塞进看板。 */
 
-export function mockupFailTag(): string {
-  return "生成中断";
-}
-
 export function mockupFailReason(raw?: string | null): string {
   const t = String(raw || "").replace(/\s+/g, " ").trim();
-  if (!t) return "生成中断，请打开查看。";
+  if (!t) return "生成失败，请重试。";
   if (/没有刀线或刀版/.test(t)) {
     return "没有刀线，无法生成展开图。请保留刀线后重新上传。";
   }
@@ -21,5 +17,5 @@ export function mockupFailReason(raw?: string | null): string {
   if (/Node不存在|演示文稿运行时/.test(t)) {
     return "演示稿暂不可用，白底和模型仍可下载。";
   }
-  return (customerCopy(t) || "生成中断").slice(0, 80);
+  return (customerCopy(t) || "生成失败").slice(0, 80);
 }

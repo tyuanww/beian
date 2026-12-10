@@ -1,6 +1,8 @@
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { Button, Empty, Modal, Table, Tag } from "antd";
+import { Pagination } from "../chrome/Pagination";
 import { deskCardState, deskClock, deskShortId, type DeskCardRow } from "./deskBoard";
+import { paginateRows } from "./paginateRows";
 
 type Props = {
   title: string;
@@ -11,13 +13,33 @@ type Props = {
 
 export function DeskCol({ title, hint, rows, onOpen }: Props) {
   const [open, setOpen] = useState(false);
+  const [requestedPage, setRequestedPage] = useState(1);
+  const tableViewport = useRef<HTMLDivElement>(null);
+  const { page, pageCount, rows: items } = paginateRows(rows, requestedPage);
+
+  if (requestedPage !== page) setRequestedPage(page);
+
+  useLayoutEffect(() => {
+    tableViewport.current?.scrollTo(0, 0);
+  }, [open, page]);
+
+  const openAll = () => {
+    setRequestedPage(1);
+    setOpen(true);
+  };
+
+  const openRecord = (id: string) => {
+    setOpen(false);
+    onOpen(id);
+  };
+
   return (
     <div className="review-col">
       <div className="review-col-head">
         <strong>{title}</strong>
         <div className="review-col-head-right">
           <span>{rows.length}</span>
-          <Button type="text" size="small" className="review-col-all" onClick={() => setOpen(true)}>
+          <Button type="text" size="small" className="review-col-all" onClick={openAll}>
             全部
           </Button>
         </div>
@@ -48,40 +70,55 @@ export function DeskCol({ title, hint, rows, onOpen }: Props) {
         title={title}
         open={open}
         onCancel={() => setOpen(false)}
-        footer={null}
+        centered
+        classNames={{ container: "desk-column-dialog", body: "desk-column-dialog-body" }}
+        footer={<Pagination page={page} pageCount={pageCount} total={rows.length} onPageChange={setRequestedPage} />}
         width={720}
         destroyOnHidden
       >
-        <Table<DeskCardRow>
-          rowKey="id"
-          size="small"
-          pagination={false}
-          dataSource={rows}
-          locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="这一列是空的" /> }}
-          onRow={(row) => ({
-            onClick: () => {
-              setOpen(false);
-              onOpen(row.id);
-            },
-            style: { cursor: "pointer" },
-          })}
-          columns={[
-            { title: "ID", dataIndex: "id", width: 120, render: (v: string) => deskShortId(v) },
-            { title: "品名", dataIndex: "title" },
-            {
-              title: "状态",
-              width: 120,
-              render: (_, row) => <Tag color={row.statusColor}>{row.statusText}</Tag>,
-            },
-            { title: "使用人", dataIndex: "actor", width: 100, render: (v: string) => v || "—" },
-            {
-              title: "工作时间",
-              dataIndex: "at",
-              width: 160,
-              render: (v: string) => deskClock(v),
-            },
-          ]}
-        />
+        <div className="desk-column-dialog-scroll" ref={tableViewport}>
+          {items.length === 0 ? (
+            <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="这一列是空的" />
+          ) : <Table<DeskCardRow>
+            className="desk-column-dialog-table"
+            rowKey="id"
+            size="small"
+            pagination={false}
+            dataSource={items}
+            onRow={(row) => ({ onClick: () => openRecord(row.id), style: { cursor: "pointer" } })}
+            columns={[
+              {
+                title: "品名",
+                dataIndex: "title",
+                render: (name: string, row) => (
+                  <button
+                    type="button"
+                    className="desk-column-dialog-record"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      openRecord(row.id);
+                    }}
+                  >
+                    {name}
+                  </button>
+                ),
+              },
+              { title: "ID", dataIndex: "id", width: 120, render: (v: string) => deskShortId(v) },
+              {
+                title: "状态",
+                width: 120,
+                render: (_, row) => <Tag color={row.statusColor}>{row.statusText}</Tag>,
+              },
+              { title: "使用人", dataIndex: "actor", width: 100, render: (v: string) => v || "—" },
+              {
+                title: "工作时间",
+                dataIndex: "at",
+                width: 160,
+                render: (v: string) => deskClock(v),
+              },
+            ]}
+          />}
+        </div>
       </Modal>
     </div>
   );

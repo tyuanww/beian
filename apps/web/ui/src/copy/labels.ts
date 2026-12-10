@@ -86,16 +86,6 @@ export function reviewCompletedLabel(completeKind?: string | null): string {
   return REVIEW_STATUS_LABEL.completed;
 }
 
-/** 打样单状态。 */
-export const MOCKUP_STATUS_LABEL = {
-  running: "生成中",
-  done: "已完成",
-  needFront: "待选正面",
-  failed: "生成失败",
-  unsupported: "结构暂不支持",
-  interrupted: "生成中断",
-} as const;
-
 /** 压缩文件状态（key 是后端 status 值）。 */
 export const COMPRESSION_STATUS_LABEL: Record<string, string> = {
   queued: "排队中",

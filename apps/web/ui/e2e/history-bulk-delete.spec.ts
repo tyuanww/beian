@@ -57,7 +57,7 @@ test("未达10MB筛选使用虚拟状态，失败标签采用错误色", async (
   let status = "";
   await page.route("**/api/history?*", async route => {
     const query = new URL(route.request().url()).searchParams;
-    status = query.get("status") || "";
+    status = query.get("display_status") || "";
     await route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [{ id: "aaaaaaaaaaaa", type: "compression", title: "未达标合成压缩", product_name: "", status: "failed", created_at: "2026-10-01T00:00:00.000Z", creator_id: "ou_e2e_synthetic", creator_name: "合成用户", names: ["target.pdf"], matched_names: [], visibility: "team" }], total: 1, next_cursor: null,
       facets: { type: { review: 0, mockup: 0, compression: 1, upload: 0 }, status: { failed: 1, unmet_target: 1 } } }) });
   });

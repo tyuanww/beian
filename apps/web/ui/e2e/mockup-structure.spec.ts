@@ -1,5 +1,5 @@
 import type { Locator } from "@playwright/test";
-import { expect, test, type SyntheticMockup } from "./fixtures";
+import { twoSidedPouchPreview, expect, test, type SyntheticMockup } from "./fixtures";
 
 const ARTWORK =
   "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='90'%3E%3Crect width='160' height='90' fill='%23fff4ee'/%3E%3Ctext x='42' y='48' font-size='12'%3EPRODUCT FRONT%3C/text%3E%3C/svg%3E";
@@ -195,7 +195,7 @@ test("无显式语义时已登录账号可多选本稿候选层并重跑同一�
   await expect(submit).toBeInViewport({ ratio: 1 });
   await submit.click();
 
-  await expect(page.getByText("生成中", { exact: true }).first()).toBeVisible();
+  await expect(page.getByRole("heading", { name: "排队中" })).toBeVisible();
   const selection = syntheticApi.calls.find(
     (call) => call.method === "POST" && call.path === `/api/mockups/${mockup.id}/structure/input`,
   );
@@ -264,7 +264,7 @@ test("旧单用原刀版重新识别，缩放拖动后仍可以提交", async ({
   const submit = page.getByRole("button", { name: "按当前图层重新识别" });
   await expect(submit).toBeInViewport({ ratio: 1 });
   await submit.click();
-  await expect(page.getByText("正在生成，可离开页面。")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "排队中" })).toBeVisible();
   const selection = syntheticApi.calls.filter(
     (call) => call.method === "POST" && call.path === `/api/mockups/${mockup.id}/structure/input`,
   );
@@ -330,7 +330,7 @@ test("原稿重扫已排队但响应丢失时取回同一单并继续选正面",
   await expect(rescan).toHaveCount(0);
   await page.getByRole("checkbox", { name: /折线/ }).uncheck();
   await rescan.click();
-  await expect(page.getByText("正在生成，可离开页面。")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "排队中" })).toBeVisible();
   expect(mockup.job_status).toBe("queued");
   expect(syntheticApi.calls.filter((call) => call.method === "GET" && call.path === detailPath)).toHaveLength(2);
   expect(syntheticApi.calls.filter((call) => call.method === "POST" && call.path === `${detailPath}/structure/input`)
@@ -560,7 +560,7 @@ test("按原稿仍无法验证结构时保留人工选层，刷新也不自动�
   await expect(page.getByRole("checkbox")).toHaveCount(0);
   await expect(page.getByText(/重新上传/)).toHaveCount(0);
   await rescan.click();
-  await expect(page.getByText("正在生成，可离开页面。")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "排队中" })).toBeVisible();
 
   Object.assign(mockup, {
     status: "review_required",
@@ -584,7 +584,7 @@ test("按原稿仍无法验证结构时保留人工选层，刷新也不自动�
   await expect(submit).toBeDisabled();
   await layer.check();
   await submit.click();
-  await expect(page.getByText("正在生成，可离开页面。")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "排队中" })).toBeVisible();
 
   Object.assign(mockup, {
     status: "unsupported",
@@ -631,7 +631,7 @@ test("唯一上刀线时黑盒提交默认结构层，不展示选层", async ({
   syntheticApi.mockups.push(mockup);
 
   await page.goto(`/mockup/${mockup.id}`);
-  await expect(page.getByText("生成中", { exact: true }).first()).toBeVisible();
+  await expect(page.getByRole("heading", { name: "排队中" })).toBeVisible();
   await expect(page.getByRole("checkbox")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "重新识别结构" })).toHaveCount(0);
   const selection = syntheticApi.calls.find(
@@ -927,7 +927,7 @@ test("已登录账号只需看展开图、选择正面并生成，朝向由系�
   await startButton.click({ trial: true });
   await startButton.click();
 
-  await expect(page.getByText("生成中", { exact: true }).first()).toBeVisible();
+  await expect(page.getByRole("heading", { name: "排队中" })).toBeVisible();
   const confirmation = syntheticApi.calls.find(
     (call) => call.method === "POST" && call.path === `/api/mockups/${mockup.id}/structure`,
   );
@@ -949,16 +949,7 @@ test("双面片装的图层默认全选，滚轮放大和拖动后可以点图�
     job_status: "waiting_input",
     structure_status: "review_required",
     structure_code: "structure_face_mapping_incomplete",
-    flat_pouch_faces: 2,
-    files: ["front", "back"].map((face) => ({ key: `read_${face}`, name: `panel_${face}.png` })),
-    flat_pouch_preview: {
-      image_url: POUCH_ARTWORK,
-      page_size_mm: [260, 150],
-      faces: [
-        { id: "front", points_mm: [[18, 11], [94, 11], [94, 31], [90, 34], [94, 37], [94, 129], [18, 129], [18, 37], [22, 34], [18, 31]] },
-        { id: "back", points_mm: [[126, 11], [202, 11], [202, 31], [198, 34], [202, 37], [202, 129], [126, 129], [126, 37], [130, 34], [126, 31]] },
-      ],
-    },
+    ...twoSidedPouchPreview(POUCH_ARTWORK),
     front_artwork_layers: layerPreview,
   };
   syntheticApi.mockups.push(mockup);

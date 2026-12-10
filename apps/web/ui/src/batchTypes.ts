@@ -1,3 +1,5 @@
+import type { MockupDisplayProgress, MockupDisplayStatus } from "../../server/src/jobDisplayStatus.js";
+
 export type UnfoldedPrint = {
   status: "unavailable" | "queued" | "running" | "ready" | "failed";
   reason?: string;
@@ -21,6 +23,9 @@ export type HistoryItem = {
   title: string; product_name: string; status: string; created_at: string;
   creator_id: string; creator_name: string | null; names: string[]; matched_names: string[];
   visibility: "owner" | "team" | "upload_owner";
+  display_status?: MockupDisplayStatus;
+  job_progress?: MockupDisplayProgress;
+  complete_kind?: string | null;
 };
 export type HistoryResult = {
   items: HistoryItem[]; next_cursor: string | null; total: number;
