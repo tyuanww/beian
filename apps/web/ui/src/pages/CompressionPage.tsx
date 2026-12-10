@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Alert, App, Button, Empty, Input, Modal, Progress, Space, Table, Tag } from "antd";
 import { api, UploadPausedError, type PendingUploadReceipt, type UploadProgress } from "../api";
-import type { CompressionBatch, CompressionFile } from "../batchTypes";
+import type { CompressionBatch, CompressionFile, CompressionFilingMode } from "../batchTypes";
 import { customerCopy } from "./customerCopy";
 import { COMPRESSION_STATUS_LABEL, creatorLabel, UPLOAD_WAITING_COPY } from "../copy/labels";
 import { bytesTooLarge, uploadTooLargeText } from "../uploadLimit";
@@ -24,6 +24,7 @@ export function validateCompressionFiles(files: readonly File[]): string | null 
 }
 const ready = (file: CompressionFile) => (file.status === "succeeded" || file.status === "passthrough") && Boolean(file.key);
 const fileUrl = (id: string, key: string) => `/api/compressions/${id}/files/${encodeURIComponent(key)}`;
+const downloadLabel = (file: CompressionFile) => file.output_variant === "filing" ? "下载备案版" : "下载";
 
 type Props = { id: string | null; receiptId?: string | null; owner: string; canCreate: boolean; canExport: boolean; canAdmin: boolean;
   onOpen: (id: string) => void; onBack: () => void; onHistory: () => void };
@@ -177,10 +178,10 @@ function CompressionDetail({ id, canCreate, canExport, canAdmin, onBack, onHisto
   const available = batch?.files.filter(ready).length || 0;
   const processing = batch?.files.filter(file => file.status === "queued" || file.status === "running").length || 0;
   const unsuccessful = batch?.files.filter(file => !ready(file) && file.status !== "queued" && file.status !== "running").length || 0;
-  async function retry(ids: string[]) {
+  async function retry(ids: string[], mode?: CompressionFilingMode) {
     if (!batch || busy || active) return;
     setBusy(true);
-    try { setBatch(await api.retryCompression(id, batch.revision, ids)); setReload(value => value + 1); }
+    try { setBatch(await api.retryCompression(id, batch.revision, ids, mode)); setReload(value => value + 1); }
     catch (err) { message.error(err instanceof Error ? err.message : "重试失败"); setReload(value => value + 1); }
     finally { setBusy(false); }
   }
@@ -197,10 +198,30 @@ function CompressionDetail({ id, canCreate, canExport, canAdmin, onBack, onHisto
         { title: "文件", key: "name", render: (_, file) => <div className="batch-file-name"><strong>{file.name}</strong><small>{file.media_type === "application/pdf" ? "目标：小于 10 MB" : "压缩图片"}</small></div> },
         { title: "原大小", dataIndex: "input_bytes", width: 115, render: displayBytes },
         { title: "新大小", key: "output_bytes", width: 125, render: (_, file) => file.output_bytes === null
-          ? file.status === "queued" || file.status === "running" ? "等待处理" : "未生成"
+          ? file.status === "queued" || file.status === "running"
+            ? "等待处理"
+            : <div>未生成{file.smallest_candidate_bytes !== undefined
+              ? <small className="compression-saving">最小候选 {displayBytes(file.smallest_candidate_bytes)}</small>
+              : null}</div>
           : <div>{displayBytes(file.output_bytes)}<small className="compression-saving">节省 {Math.max(0, (1 - file.output_bytes / file.input_bytes) * 100).toFixed(1)}%</small></div> },
-        { title: "状态", key: "status", render: (_, file) => <div><Tag color={ready(file) ? "success" : file.status === "running" || file.status === "queued" ? "processing" : file.status === "failed" ? "error" : "warning"}>{compressionStatus[file.status]}</Tag>{file.message ? <p className="page-lead">{customerCopy(file.message)}</p> : null}</div> },
-        { title: "操作", key: "actions", width: 220, render: (_, file) => <Space wrap>{ready(file) && canExport ? <><span className="format-tag">{file.media_type === "application/pdf" ? "PDF" : "图片"}</span><Button size="small" onClick={() => setPreview(file)}>预览</Button><Button size="small" href={fileUrl(id, file.key!)}>下载</Button></> : null}{file.can_retry && canCreate ? <Button size="small" disabled={active || busy} onClick={() => void retry([file.id])}>重试</Button> : null}</Space> },
+        { title: "状态", key: "status", render: (_, file) => <div>
+          <Tag color={ready(file) ? "success" : file.status === "running" || file.status === "queued" ? "processing" : file.status === "failed" ? "error" : "warning"}>{compressionStatus[file.status]}</Tag>
+          {file.message ? <p className="page-lead">{customerCopy(file.message)}</p> : null}
+          {canCreate && file.filing_action === "generate" ? <p className="page-lead">备案版会移除 Illustrator 编辑数据，保留原稿。</p> : null}
+        </div> },
+        { title: "操作", key: "actions", width: 220, render: (_, file) => <Space wrap>
+          {ready(file) && canExport ? <>
+            <span className="format-tag">{file.output_variant === "filing" ? "备案版 PDF" : file.media_type === "application/pdf" ? "PDF" : "图片"}</span>
+            <Button size="small" onClick={() => setPreview(file)}>预览</Button>
+            <Button size="small" href={fileUrl(id, file.key!)}>{downloadLabel(file)}</Button>
+          </> : null}
+          {file.can_retry && canCreate ? <Button size="small" disabled={active || busy} onClick={() => void retry([file.id])}>重试</Button> : null}
+          {file.filing_action && canCreate ? <Button
+            size="small"
+            disabled={active || busy}
+            onClick={() => void retry([file.id], file.filing_action === "generate" ? "filing" : "check_filing")}
+          >{file.filing_action === "generate" ? "生成备案版 PDF" : "检查能否生成备案版"}</Button> : null}
+        </Space> },
       ]} />
     </div> : !error ? <Empty description="正在加载…" /> : null}
     {preview ? <ResultPreview id={id} file={preview} onClose={() => setPreview(null)} /> : null}
@@ -222,7 +243,7 @@ function ResultPreview({ id, file, onClose }: { id: string; file: CompressionFil
     }).catch(err => { if (!controller.signal.aborted) setError(err instanceof Error ? err.message : "预览加载失败"); });
     return () => { controller.abort(); if (objectUrl) URL.revokeObjectURL(objectUrl); };
   }, [id, file.key]);
-  return <Modal open title={file.name} width={980} onCancel={onClose} footer={<Button href={fileUrl(id, file.key!)}>下载</Button>}>
+  return <Modal open title={file.name} width={980} onCancel={onClose} footer={<Button href={fileUrl(id, file.key!)}>{downloadLabel(file)}</Button>}>
     <p className="page-lead">请查看文字、公章和页面。</p>
     {error ? <Alert type="error" title={error} /> : url ? file.media_type === "application/pdf"
       ? <iframe className="result-preview" title="压缩结果预览" src={url} /> : <img className="result-preview" alt="压缩结果" src={url} /> : <p role="status">正在加载预览…</p>}

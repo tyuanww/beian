@@ -136,14 +136,22 @@ export function compressionToolsForMedia(media: CompressionMediaType): readonly 
   return media === "application/pdf" ? ["qpdf", "java", "pdfbox"] : ["sharp"];
 }
 
+export function compressionFileBlocker(
+  media: CompressionMediaType,
+  capability: { budget: string; missing: readonly string[]; diskFreeBytes: number },
+  policy: Pick<CompressionPolicySnapshot, "required_free_bytes"> = COMPRESSION_POLICY,
+): "platform_budget_unavailable" | "disk_space" | "dependency_missing" | null {
+  if (capability.budget !== "enforced") return "platform_budget_unavailable";
+  if (!(capability.diskFreeBytes >= policy.required_free_bytes)) return "disk_space";
+  return compressionToolsForMedia(media).some((tool) => capability.missing.includes(tool)) ? "dependency_missing" : null;
+}
+
 export function compressionFileReady(
   media: CompressionMediaType,
   capability: { budget: string; missing: readonly string[]; diskFreeBytes: number },
   policy: Pick<CompressionPolicySnapshot, "required_free_bytes"> = COMPRESSION_POLICY,
 ): boolean {
-  return capability.budget === "enforced" &&
-    capability.diskFreeBytes >= policy.required_free_bytes &&
-    compressionToolsForMedia(media).every((tool) => !capability.missing.includes(tool));
+  return compressionFileBlocker(media, capability, policy) === null;
 }
 
 export function isCompressionAssetField(field: string): boolean {

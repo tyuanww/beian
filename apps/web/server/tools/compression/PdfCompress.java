@@ -1,8 +1,17 @@
 import java.io.File;
+import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.file.Files;
+import java.security.DigestOutputStream;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Map;
@@ -16,8 +25,10 @@ import org.apache.pdfbox.cos.COSInteger;
 import org.apache.pdfbox.cos.COSName;
 import org.apache.pdfbox.cos.COSObject;
 import org.apache.pdfbox.cos.COSObjectKey;
+import org.apache.pdfbox.cos.COSStream;
 import org.apache.pdfbox.cos.COSString;
 import org.apache.pdfbox.io.RandomAccessReadBufferedFile;
+import org.apache.pdfbox.pdfwriter.compress.CompressParameters;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.PDResources;
@@ -34,7 +45,7 @@ import org.apache.pdfbox.pdmodel.interactive.form.PDSignatureField;
 
 /**
  * 小型 PDFBox 3.0.5 helper。不渲染整页，不灰度，不拆页，不删页。
- * 只把无蒙版的 DeviceRGB DCT 图片按给定质量重压，其它对象原样保留。
+ * 普通压缩只重编码无蒙版的 DeviceRGB DCT 图片。
  * 退出码：0 完成，2 内容不能安全重写，3 超出页数/对象/像素预算，4 过滤器不能安全解码。
  */
 public final class PdfCompress {
@@ -44,6 +55,9 @@ public final class PdfCompress {
     private static final long MAX_PIXELS = 32_000_000L;
     private static final long MAX_DECODE_BYTES = 128L * 1024L * 1024L;
     private static final long MAX_DECODE_STREAM_BYTES = 1024L * 1024L * 1024L;
+    private static final COSName PIECE_INFO = COSName.getPDFName("PieceInfo");
+    private static final COSName ILLUSTRATOR = COSName.getPDFName("Illustrator");
+    private static final COSName PRIVATE = COSName.getPDFName("Private");
 
     private PdfCompress() {
     }
@@ -70,7 +84,11 @@ public final class PdfCompress {
             return 2;
         }
         String mode = args[0];
-        int requiredArgs = "recompress".equals(mode) ? 4 : 2;
+        int requiredArgs = switch (mode) {
+            case "recompress" -> 4;
+            case "filing" -> 3;
+            default -> 2;
+        };
         if (args.length != requiredArgs && args.length != requiredArgs + 1) {
             return 2;
         }
@@ -86,6 +104,9 @@ public final class PdfCompress {
         if ("boxes".equals(mode)) {
             System.out.println(boxes(input, limits));
             return 0;
+        }
+        if ("filing".equals(mode)) {
+            return filing(input, new File(args[2]), limits);
         }
         if ("recompress".equals(mode)) {
             int quality = Integer.parseInt(args[3]);
@@ -121,7 +142,8 @@ public final class PdfCompress {
                     + ",\"docMdp\":" + report.docMdp
                     + ",\"signatureUnknown\":" + report.unknown
                     + ",\"stampAnnotations\":" + report.stamps
-                    + ",\"incremental\":" + report.incremental + "}";
+                    + ",\"incremental\":" + report.incremental
+                    + ",\"hasIllustratorEditData\":" + !illustratorOwners(doc).isEmpty() + "}";
         }
     }
 
@@ -168,6 +190,147 @@ public final class PdfCompress {
         return Loader.loadPDF(new RandomAccessReadBufferedFile(input));
     }
 
+    private static ArrayList<COSDictionary> illustratorOwners(PDDocument doc) {
+        ArrayList<COSDictionary> owners = new ArrayList<>();
+        owners.add(doc.getDocumentCatalog().getCOSObject());
+        for (PDPage page : doc.getPages()) owners.add(page.getCOSObject());
+        owners.removeIf(owner -> !hasIllustratorData(owner));
+        return owners;
+    }
+
+    private static boolean hasIllustratorData(COSDictionary owner) {
+        if (!(owner.getDictionaryObject(PIECE_INFO) instanceof COSDictionary piece) || piece instanceof COSStream
+                || !(piece.getDictionaryObject(ILLUSTRATOR) instanceof COSDictionary illustrator) || illustrator instanceof COSStream
+                || !(illustrator.getDictionaryObject(PRIVATE) instanceof COSDictionary data) || data instanceof COSStream) {
+            return false;
+        }
+        for (COSName key : data.keySet()) {
+            if (key.getName().matches("AI(?:PDF)?PrivateData[0-9]*")
+                    && data.getDictionaryObject(key) instanceof COSStream stream && stream.getLength() > 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static int filing(File input, File output, Limits limits) throws IOException {
+        if (output.exists() || input.getCanonicalFile().equals(output.getCanonicalFile())) return 2;
+        boolean verified = false;
+        try {
+            verified = writeFilingCopy(input, output, limits);
+            return verified ? 0 : 2;
+        } finally {
+            if (!verified) Files.deleteIfExists(output.toPath());
+        }
+    }
+
+    private static boolean writeFilingCopy(File input, File output, Limits limits) throws IOException {
+        byte[] expected;
+        try (PDDocument doc = open(input)) {
+            guardStructure(doc, limits);
+            Report signatures = signatureReport(doc, input.length(), limits);
+            if (doc.isEncrypted() || signatures.docMdp || signatures.unknown || signatures.filledSignatures > 0) return false;
+            ArrayList<COSDictionary> owners = illustratorOwners(doc);
+            if (owners.isEmpty()) return false;
+            for (COSDictionary owner : owners) {
+                COSDictionary piece = new COSDictionary((COSDictionary) owner.getDictionaryObject(PIECE_INFO));
+                piece.removeItem(ILLUSTRATOR);
+                if (piece.size() == 0) owner.removeItem(PIECE_INFO);
+                else owner.setItem(PIECE_INFO, piece);
+            }
+            expected = filingFingerprint(doc, limits);
+            // PDFBox 3.0.5 can omit the xref stream's self-entry. A classic
+            // table keeps the existing image/content streams and passes qpdf.
+            doc.getDocument().setIsXRefStream(false);
+            doc.save(output, CompressParameters.NO_COMPRESSION);
+        }
+        try (PDDocument saved = open(output)) {
+            guardStructure(saved, limits);
+            return illustratorOwners(saved).isEmpty() && Arrays.equals(expected, filingFingerprint(saved, limits));
+        }
+    }
+
+    private static byte[] filingFingerprint(PDDocument doc, Limits limits) throws IOException {
+        final MessageDigest digest;
+        try {
+            digest = MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException(ex);
+        }
+        try (DataOutputStream out = new DataOutputStream(new DigestOutputStream(OutputStream.nullOutputStream(), digest))) {
+            FilingFingerprint fingerprint = new FilingFingerprint(out, limits);
+            fingerprint.write(doc.getDocumentCatalog().getCOSObject(), 0);
+            fingerprint.write(doc.getDocument().getTrailer().getDictionaryObject(COSName.INFO), 0);
+        }
+        return digest.digest();
+    }
+
+    private static final class FilingFingerprint {
+        final DataOutputStream out;
+        final Limits limits;
+        final Map<COSBase, Integer> visited = new IdentityHashMap<>();
+        final byte[] buffer = new byte[8192];
+        long streamBytes;
+        long entries;
+
+        FilingFingerprint(DataOutputStream out, Limits limits) {
+            this.out = out;
+            this.limits = limits;
+        }
+
+        void write(COSBase value, int depth) throws IOException {
+            if (depth > 128 || ++entries > 8L * limits.objects) throw new ResourceLimit();
+            if (value instanceof COSObject object) {
+                write(object.getObject(), depth + 1);
+            } else if (value instanceof COSDictionary || value instanceof COSArray) {
+                Integer previous = visited.putIfAbsent(value, visited.size());
+                if (previous != null) {
+                    out.writeByte('r');
+                    out.writeInt(previous);
+                } else if (value instanceof COSDictionary dictionary) {
+                    writeDictionary(dictionary, depth);
+                } else {
+                    COSArray elements = (COSArray) value;
+                    out.writeByte('a');
+                    out.writeInt(elements.size());
+                    for (COSBase element : elements) write(element, depth + 1);
+                }
+            } else if (value instanceof COSString string) {
+                byte[] bytes = string.getBytes();
+                out.writeByte('s');
+                out.writeInt(bytes.length);
+                out.write(bytes);
+            } else {
+                out.writeByte('v');
+                out.writeUTF(value == null ? "null" : value.toString());
+            }
+        }
+
+        void writeDictionary(COSDictionary dictionary, int depth) throws IOException {
+            boolean hasStream = dictionary instanceof COSStream;
+            ArrayList<COSName> keys = new ArrayList<>(dictionary.keySet());
+            if (hasStream) keys.remove(COSName.LENGTH);
+            keys.sort(Comparator.comparing(COSName::getName));
+            out.writeByte(hasStream ? 't' : 'd');
+            out.writeInt(keys.size());
+            for (COSName key : keys) {
+                out.writeUTF(key.getName());
+                write(dictionary.getItem(key), depth + 1);
+            }
+            if (dictionary instanceof COSStream stream) {
+                out.writeLong(stream.getLength());
+                try (InputStream input = stream.createRawInputStream()) {
+                    int count;
+                    while ((count = input.read(buffer)) != -1) {
+                        streamBytes += count;
+                        if (streamBytes > limits.decodeStreamBytes) throw new ResourceLimit();
+                        out.write(buffer, 0, count);
+                    }
+                }
+            }
+        }
+    }
+
     private static void guardStructure(PDDocument doc, Limits limits) {
         int pages = doc.getNumberOfPages();
         int objects = doc.getDocument().getXrefTable().size();
@@ -197,7 +360,7 @@ public final class PdfCompress {
         report.incremental = trailer != null && trailer.getDictionaryObject(COSName.PREV) != null;
         report.unknown |= report.incremental;
         try {
-            PDAcroForm form = doc.getDocumentCatalog().getAcroForm();
+            PDAcroForm form = doc.getDocumentCatalog().getAcroForm(null);
             if (form != null) {
                 for (PDField field : form.getFieldTree()) {
                     if (!(field instanceof PDSignatureField)) continue;

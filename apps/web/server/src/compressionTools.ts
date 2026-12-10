@@ -15,12 +15,13 @@ import {
 import {
   COMPRESSION_POLICY,
   effectiveCompressionPolicy,
-  compressionFileReady,
+  compressionFileBlocker,
   type CompressionPolicySnapshot,
   type CompressionMediaType,
 } from "./compressionPolicy.js";
 import { isFile, pdfboxJar, qpdfVersionMatches, resolveExecutable, type CompressionCapability } from "./compressionProbe.js";
-import type { CompressionFileRecord } from "./compressionStore.js";
+import { hashFile, type CompressionFileRecord } from "./compressionStore.js";
+import type { CompressionExecuteResult } from "./compressionExecute.js";
 
 const TOOL_DIR = join(dirname(fileURLToPath(import.meta.url)), "../tools/compression");
 const CONTAIN = join(TOOL_DIR, "contain.py");
@@ -29,11 +30,7 @@ const JAVA_SOURCE = join(TOOL_DIR, "PdfCompress.java");
 const FORBIDDEN_ARGS = ["--no-warn", "--warning-exit-0", "--optimize-images"];
 const STDOUT_LIMIT = 1024 * 1024;
 
-export type CompressionJobResult = {
-  status: CompressionFileStatus;
-  reason: string | null;
-  publish: "copy_source" | "output" | "none";
-};
+type CompressionJobResult = CompressionExecuteResult;
 
 export type CompressionProcessObserver = {
   begin(): { token: string; closePath: string };
@@ -244,8 +241,51 @@ function javaStop(status: number): CompressionJobResult | null {
   return none("failed", "interrupted");
 }
 
+function finishPdfCandidate(candidate: string, request: ResolvedJob): CompressionJobResult {
+  renameSync(candidate, request.outputPath);
+  return { status: "succeeded", reason: null, publish: "output" };
+}
+
+async function executeFilingPdf(
+  request: ResolvedJob,
+  tools: { java: string; jar: string; qpdf: string },
+): Promise<CompressionJobResult> {
+  mkdirSync(dirname(request.outputPath), { recursive: true });
+  const candidate = request.outputPath + ".filing";
+  rmSync(candidate, { force: true });
+  const created = await runContained(
+    javaHelperCommand(tools.java, tools.jar, "filing", [request.sourcePath, candidate], request.policy),
+    request,
+    dirname(candidate),
+  );
+  const stop = isStop(created) ? created.stop : javaStop(created.status);
+  if (stop) {
+    rmSync(candidate, { force: true });
+    return stop;
+  }
+  const check = await qpdfCode(tools.qpdf, qpdfCheckArgs(candidate), request);
+  if (isStop(check) || check.status !== 0 || !isFile(candidate)) {
+    rmSync(candidate, { force: true });
+    return isStop(check) ? check.stop : none("failed", "content_invalid");
+  }
+  const size = statSync(candidate).size;
+  if (!pdfUnderTarget(size) || size <= 0) {
+    rmSync(candidate, { force: true });
+    return size > 0 ? { ...none("unmet_target", "unmet_target"), smallest_candidate_bytes: size }
+      : none("failed", "content_invalid");
+  }
+  return finishPdfCandidate(candidate, request);
+}
+
 async function executePdf(request: ResolvedJob): Promise<CompressionJobResult> {
   const policy = request.policy;
+  if (request.file.pdf_action) {
+    try {
+      if (hashFile(request.sourcePath) !== request.file.sha256) return none("failed", "content_invalid");
+    } catch {
+      return none("failed", "content_invalid");
+    }
+  }
   const qpdf = resolvePinnedQpdf();
   const java = resolveExecutable("java");
   const jar = pdfboxJar();
@@ -281,7 +321,9 @@ async function executePdf(request: ResolvedJob): Promise<CompressionJobResult> {
   if (isStop(inspect)) return inspect.stop;
   const inspectStop = javaStop(inspect.status);
   if (inspectStop) return inspectStop;
-  let info: Partial<PdfInspection> & { pages?: number; objects?: number; formDepth?: number; incremental?: boolean };
+  let info: Partial<PdfInspection> & {
+    pages?: number; objects?: number; formDepth?: number; incremental?: boolean; hasIllustratorEditData?: boolean;
+  };
   try {
     info = JSON.parse(inspect.stdout) as typeof info;
   } catch {
@@ -290,7 +332,7 @@ async function executePdf(request: ResolvedJob): Promise<CompressionJobResult> {
   if (info.readable !== true || info.pages !== pages ||
       ![info.objects, info.formDepth, info.filledSignatures, info.emptySignatureFields, info.stampAnnotations]
         .every((count) => Number.isSafeInteger(count) && Number(count) >= 0) ||
-      ![info.docMdp, info.signatureUnknown, info.incremental].every((flag) => typeof flag === "boolean")) {
+      ![info.docMdp, info.signatureUnknown, info.incremental, info.hasIllustratorEditData].every((flag) => typeof flag === "boolean")) {
     return none("failed", "content_invalid");
   }
   if ((info.objects || 0) > policy.max_pdf_objects || (info.formDepth || 0) > policy.max_form_depth) {
@@ -309,13 +351,21 @@ async function executePdf(request: ResolvedJob): Promise<CompressionJobResult> {
     checkError: false,
   });
   if (!decision.rewrite) return none(decision.status, decision.reason || "content_invalid");
+  const hasIllustratorEditData = info.hasIllustratorEditData === true;
+  if (request.file.pdf_action === "check_filing") {
+    return { ...none("unmet_target", "unmet_target"), has_illustrator_edit_data: hasIllustratorEditData };
+  }
+  if (request.file.pdf_action === "filing") {
+    if (!hasIllustratorEditData) return { ...none("unmet_target", "unmet_target"), has_illustrator_edit_data: false };
+    return executeFilingPdf(request, { java, qpdf, jar });
+  }
 
   const sourceBoxes = await runContained(javaHelperCommand(javaBin, jar, "boxes", [request.sourcePath], policy), request);
   if (isStop(sourceBoxes)) return sourceBoxes.stop;
   const sourceStop = javaStop(sourceBoxes.status);
   if (sourceStop) return sourceStop;
   const started = Date.now();
-  let oversize = false;
+  let smallestCandidate: number | undefined;
   let roundIndex = 0;
   mkdirSync(dirname(request.outputPath), { recursive: true });
   for (const round of pdfRoundPlan(policy)) {
@@ -354,8 +404,8 @@ async function executePdf(request: ResolvedJob): Promise<CompressionJobResult> {
       rmSync(candidate, { force: true });
       continue;
     }
-    if (!pdfUnderTarget(size)) {
-      oversize = true;
+    const oversize = !pdfUnderTarget(size);
+    if (oversize && smallestCandidate !== undefined && size >= smallestCandidate) {
       rmSync(candidate, { force: true });
       continue;
     }
@@ -363,6 +413,11 @@ async function executePdf(request: ResolvedJob): Promise<CompressionJobResult> {
     if (isStop(again)) {
       rmSync(candidate, { force: true });
       return again.stop;
+    }
+    const clean = again.status === 0;
+    if (oversize && !clean) {
+      rmSync(candidate, { force: true });
+      continue;
     }
     const candidatePages = await pageCount(qpdf, candidate, request);
     if (typeof candidatePages !== "number") {
@@ -375,26 +430,29 @@ async function executePdf(request: ResolvedJob): Promise<CompressionJobResult> {
       rmSync(candidate, { force: true });
       return boxes.stop;
     }
-    const clean = interpretQpdfExit("check", again.status).ok && again.status === 0;
     const sameBoxes = boxes.status === 0 && boxes.stdout.trim() === sourceBoxes.stdout.trim();
     if (!clean || candidatePages !== pages || !sameBoxes) {
       rmSync(candidate, { force: true });
-      if (round.kind === "quality" && (candidatePages !== pages || !sameBoxes)) return none("failed", "content_invalid");
+      if (!oversize && round.kind === "quality" && (candidatePages !== pages || !sameBoxes)) return none("failed", "content_invalid");
       continue;
     }
-    renameSync(candidate, request.outputPath);
-    return { status: "succeeded", reason: null, publish: "output" };
+    if (!oversize) return finishPdfCandidate(candidate, request);
+    smallestCandidate = size;
+    rmSync(candidate, { force: true });
   }
-  return none(oversize ? "unmet_target" : "failed", oversize ? "unmet_target" : "content_invalid");
+  return smallestCandidate === undefined ? none("failed", "content_invalid") : {
+    ...none("unmet_target", "unmet_target"),
+    has_illustrator_edit_data: hasIllustratorEditData,
+    smallest_candidate_bytes: smallestCandidate,
+  };
 }
 
 export async function runCompressionJob(request: JobRequest): Promise<CompressionJobResult> {
   if (request.capability.budget !== "enforced") return none("failed", "platform_budget_unavailable");
   const policy = effectiveCompressionPolicy(request.file);
   if (!policy) return none("failed", "policy_unavailable");
-  if (!compressionFileReady(request.file.media_type, request.capability, policy)) {
-    return none("failed", "dependency_missing");
-  }
+  const blocker = compressionFileBlocker(request.file.media_type, request.capability, policy);
+  if (blocker) return none("failed", blocker);
   if (request.signal.aborted) return none("failed", "timed_out");
   const resolved = { ...request, policy, python: request.capability.python };
   if (request.file.media_type === "application/pdf") return executePdf(resolved);

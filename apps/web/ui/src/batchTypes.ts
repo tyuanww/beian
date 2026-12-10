@@ -1,4 +1,5 @@
 import type { MockupDisplayProgress, MockupDisplayStatus } from "../../server/src/jobDisplayStatus.js";
+export type { CompressionFilingMode } from "../../server/src/compressionModel.js";
 
 export type UnfoldedPrint = {
   status: "unavailable" | "queued" | "running" | "ready" | "failed";
@@ -11,6 +12,9 @@ export type CompressionFile = {
   id: string; name: string; media_type: string;
   status: "queued" | "running" | "succeeded" | "passthrough" | "unmet_target" | "unsupported" | "failed";
   input_bytes: number; output_bytes: number | null; target_bytes: number | null;
+  filing_action?: "check" | "generate";
+  output_variant?: "filing";
+  smallest_candidate_bytes?: number;
   reason: string | null; message: string; can_retry: boolean; key?: string;
 };
 export type CompressionBatch = {
