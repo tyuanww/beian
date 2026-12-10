@@ -49,6 +49,19 @@ def test_probe_cannot_claim_success_when_same_execution_path_fails(monkeypatch):
     assert owned.closed
 
 
+def test_identity_reports_own_pid_without_running_the_container_probe(monkeypatch, capsys):
+    def unexpected_container(*_):
+        pytest.fail("identity discovery must not create a container")
+
+    monkeypatch.setattr(contain.sys, "argv", ["contain.py", "--identify"])
+    monkeypatch.setattr(contain, "container", unexpected_container)
+    assert contain.main() == 0
+    assert contain.json.loads(capsys.readouterr().out) == {
+        "pid": contain.os.getpid(),
+        "base_executable": getattr(contain.sys, "_base_executable", None),
+    }
+
+
 def test_disk_monitor_checks_single_candidate_and_combined_attempt(tmp_path):
     (tmp_path / "a").write_bytes(b"a" * 6)
     (tmp_path / "b").write_bytes(b"b" * 6)

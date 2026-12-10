@@ -21,7 +21,7 @@ beforeEach(async () => {
   rmSync(store.compressionRoot(), { recursive: true, force: true });
   runtime.setCompressionClockForTest(null);
   setCompressionExecutorForTest(passthrough);
-  setCompressionCapabilityForTest({ budget: "enforced", mechanism: "synthetic", toolsReady: true, missing: [], diskFreeBytes: 8e9,
+  setCompressionCapabilityForTest({ budget: "enforced", mechanism: "synthetic", python: process.execPath, toolsReady: true, missing: [], diskFreeBytes: 8e9,
     toolGeneration: "synthetic", policyFingerprint: compressionPolicyFingerprint(), versions: { sharp: "test", qpdf: "test", java: "test", pdfbox: "test" } });
 });
 function batch() {

@@ -256,8 +256,12 @@ def probe():
 
 
 def main():
+    if sys.argv[1:] == ["--identify"]:
+        print(json.dumps({"pid": os.getpid(),
+                          "base_executable": getattr(sys, "_base_executable", None)}))
+        return 0
     if sys.argv[1:] == ["--probe"]:
-        print(json.dumps(probe()))
+        print(json.dumps({**probe(), "pid": os.getpid()}))
         return 0
     split = sys.argv.index("--")
     options, command = sys.argv[1:split], sys.argv[split + 1:]

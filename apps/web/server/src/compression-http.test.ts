@@ -25,6 +25,7 @@ function ready(toolGeneration = "test-gen") {
   return {
     budget: "enforced" as const,
     mechanism: "test",
+    python: process.execPath,
     toolsReady: true,
     missing: [],
     diskFreeBytes: 8 * 1024 * 1024 * 1024,
@@ -333,7 +334,7 @@ describe("compression http", () => {
   it("fails closed before claiming a receipt", async () => {
     const owner = "ou_preflight";
     const receipt = await stage(owner, [{ field: "asset1", name: "a.jpg", buf: jpeg("budget") }]);
-    setCompressionCapabilityForTest({ ...ready(), budget: "unavailable" as const, mechanism: "rlimit-unavailable", toolsReady: false });
+    setCompressionCapabilityForTest({ ...ready(), budget: "unavailable", mechanism: "platform-budget-unavailable", python: null, toolsReady: false });
     const blocked = await app.request("/api/compressions/start", {
       method: "POST",
       headers: { ...auth(owner), "content-type": "application/json" },
