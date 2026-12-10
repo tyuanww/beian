@@ -4,6 +4,7 @@ import type { Session } from "./auth.js";
 import {
   compressionProblem,
   isCompressionFilingMode,
+  isPdfCompressionLevel,
   isFilingCompressionOutput,
   type PublicCompressionBatch,
 } from "./compressionModel.js";
@@ -139,10 +140,12 @@ function titleOf(raw: unknown, names: string[]): string {
 
 async function startCompression(
   session: Session,
-  body: { receipt?: unknown; title?: unknown },
+  body: { receipt?: unknown; title?: unknown; pdf_level?: unknown },
   draining: boolean,
 ): Promise<{ status: 200 | 202; batch: PublicCompressionBatch }> {
   if (draining) throw compressionProblem("compression_draining");
+  const pdfLevel = body?.pdf_level;
+  if (pdfLevel !== undefined && !isPdfCompressionLevel(pdfLevel)) throw compressionProblem("compression_query_invalid");
   const receiptId = String(body?.receipt || "");
   if (!isTid(receiptId)) throw compressionProblem("compression_query_invalid");
   const owner = receiptOwner(session);
@@ -163,6 +166,10 @@ async function startCompression(
     const capability = assessCapability();
     if (capability.budget !== "enforced") throw compressionProblem("platform_budget_unavailable");
     if (capability.diskFreeBytes < COMPRESSION_REQUIRED_FREE_BYTES) throw compressionProblem("disk_space");
+    if (pdfLevel !== undefined && !files.some((file) => file.media_type === "application/pdf")) {
+      throw compressionProblem("compression_query_invalid");
+    }
+    if (pdfLevel !== undefined && !capability.stirling) throw compressionProblem("dependency_missing");
     if (files.some((file) => !compressionFileReady(file.media_type, capability))) {
       throw compressionProblem("dependency_missing");
     }
@@ -180,6 +187,7 @@ async function startCompression(
         createdBy: viewer.name || owner,
         receiptId,
         files: frozen,
+        pdfLevel,
         policyFingerprint: capability.policyFingerprint,
         toolGeneration: capability.toolGeneration,
       });
@@ -250,7 +258,7 @@ export function registerCompressionRoutes(
     const session = deps.need(c, "create");
     const body = await c.req.json().catch(() => {
       throw compressionProblem("compression_query_invalid");
-    }) as { receipt?: unknown; title?: unknown };
+    }) as { receipt?: unknown; title?: unknown; pdf_level?: unknown };
     const started = await startCompression(session, body, deps.draining());
     return c.json(started.batch, started.status);
   });
@@ -267,6 +275,12 @@ export function registerCompressionRoutes(
     return c.json(viewer.admin && snapshot.unreadable > 0
       ? { items, unreadable_ids: snapshot.unreadable_ids }
       : { items });
+  });
+
+  app.get("/api/compressions/options", (c) => {
+    deps.need(c, "create");
+    const capability = assessCapability();
+    return c.json({ manual_pdf_available: Boolean(capability.stirling && compressionFileReady("application/pdf", capability)) });
   });
 
   app.get("/api/compressions/:id", (c) => {
@@ -286,9 +300,10 @@ export function registerCompressionRoutes(
     if (!viewer.admin && viewer.id !== batch.owner_id) throw compressionProblem("compression_forbidden");
     const body = await c.req.json().catch(() => {
       throw compressionProblem("compression_query_invalid");
-    }) as { expected_revision?: unknown; file_ids?: unknown; mode?: unknown } | null;
+    }) as { expected_revision?: unknown; file_ids?: unknown; mode?: unknown; pdf_level?: unknown } | null;
     if (!body || typeof body !== "object" || Array.isArray(body) ||
-        (body.mode !== undefined && !isCompressionFilingMode(body.mode))) {
+        (body.mode !== undefined && !isCompressionFilingMode(body.mode)) ||
+        (body.pdf_level !== undefined && (body.mode !== undefined || !isPdfCompressionLevel(body.pdf_level)))) {
       throw compressionProblem("compression_query_invalid");
     }
     if (body.file_ids != null && (!Array.isArray(body.file_ids) || body.file_ids.some((item) => typeof item !== "string"))) {
@@ -299,6 +314,7 @@ export function registerCompressionRoutes(
       Number(body.expected_revision),
       body.file_ids as string[] | undefined,
       body.mode,
+      body.pdf_level,
     );
     return c.json(toPublicCompression(result.batch, viewer), result.replay ? 200 : 202);
   });

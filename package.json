@@ -22,7 +22,8 @@
     "node": ">=20"
   },
   "devDependencies": {
-    "@ant-design/cli": "6.6.1"
+    "@ant-design/cli": "6.6.1",
+    "@types/react": "^18.3.24"
   },
   "overrides": {
     "sharp": "0.34.4",

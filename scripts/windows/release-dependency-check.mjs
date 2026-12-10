@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join, posix, resolve } from "node:path";
 
 const MANIFEST_PATHS = [
   "package.json",
@@ -104,33 +105,55 @@ function isInstalledPackagePath(path) {
   return path.startsWith("node_modules/") || path.includes("/node_modules/");
 }
 
-function packageNameFromPath(path) {
-  const index = path.lastIndexOf("node_modules/");
-  return path.slice(index + "node_modules/".length);
+function dependencyPath(entries, importer, name) {
+  for (let directory = importer || "."; ; directory = posix.dirname(directory)) {
+    if (posix.basename(directory) !== "node_modules") {
+      const candidate = posix.join(directory, "node_modules", name);
+      if (Object.hasOwn(entries, candidate)) return candidate;
+    }
+    if (directory === "." || directory === "/") return undefined;
+  }
 }
 
-// Names that an installed package (or a workspace manifest) asks for. An optional
-// lock entry nobody installed asks for was skipped together with its platform-only
-// parent (e.g. @img/sharp-wasm32 -> @emnapi/runtime -> tslib) and may be absent.
-function requestedNames(expected, installed) {
-  const names = new Set();
-  const collect = (entry) => {
-    for (const key of ["dependencies", "optionalDependencies"]) {
-      for (const name of Object.keys(entry?.[key] ?? {})) names.add(name);
-    }
-  };
+// A nested copy can satisfy an installed importer even when a skipped optional
+// branch is the only importer of a hoisted copy with the same name.
+function requestedPaths(expected, installed) {
+  const paths = new Set();
   for (const [path, entry] of Object.entries(expected)) {
-    if (!isInstalledPackagePath(path)) collect(entry);
+    if (isInstalledPackagePath(path) && !Object.hasOwn(installed, path)) continue;
+    for (const key of ["dependencies", "optionalDependencies", "peerDependencies"]) {
+      for (const name of Object.keys(entry[key] ?? {})) {
+        if (key === "peerDependencies" && entry.peerDependenciesMeta?.[name]?.optional === true) continue;
+        const dependency = dependencyPath(expected, path, name);
+        if (dependency) paths.add(dependency);
+      }
+    }
   }
-  for (const [path, entry] of Object.entries(installed)) {
-    if (isInstalledPackagePath(path)) collect(entry);
-  }
-  return names;
+  return paths;
+}
+
+function bundledNpmSemver() {
+  const nodeDirectory = dirname(realpathSync(process.execPath));
+  const dependency = "node_modules/npm/node_modules/semver";
+  const candidates = [join(nodeDirectory, dependency), resolve(nodeDirectory, "..", "lib", dependency)];
+  const semver = candidates.find((path) => existsSync(join(path, "package.json")));
+  if (!semver) throw new Error("semver was not found in the active Node distribution's bundled npm");
+  return createRequire(import.meta.url)(semver).satisfies;
+}
+
+function expectedMissingPackage(path, entry, installed, requested, satisfies) {
+  if (!appliesToThisPlatform(entry)) return false;
+  const parentIndex = path.lastIndexOf("/node_modules/");
+  const parent = parentIndex < 0 ? "" : path.slice(0, parentIndex);
+  if (isInstalledPackagePath(parent) && !installed[parent]) return false;
+  if (entry.optional !== true) return true;
+  return requested.has(path) &&
+    (!entry.engines?.node || satisfies(process.version, entry.engines.node, { includePrerelease: true }));
 }
 
 // Compare npm's hidden lockfile (written by `npm ci` into node_modules) with the
 // target revision's package-lock.json. Every lock entry that applies to this
-// OS/CPU must be installed with the same version/resolved/integrity/link; an
+// OS/CPU, Node and install mode must match version/resolved/integrity/link; an
 // installed entry the target lock does not know is an unverified graph.
 function installedProblems(directoryInput, rootInput, revisionInput) {
   const directory = resolve(directoryInput);
@@ -141,15 +164,14 @@ function installedProblems(directoryInput, rootInput, revisionInput) {
   const expected = lock.packages ?? {};
   const installed = hidden.packages ?? {};
   const problems = [];
-  const requested = requestedNames(expected, installed);
+  const requested = requestedPaths(expected, installed);
+  let compareEngine;
+  const satisfies = (...args) => (compareEngine ??= bundledNpmSemver())(...args);
   for (const [path, entry] of Object.entries(expected)) {
     if (!isInstalledPackagePath(path)) continue;
     const actual = installed[path];
     if (!actual) {
-      if (!appliesToThisPlatform(entry)) continue;
-      const optional = entry.optional === true || entry.devOptional === true;
-      if (optional && !requested.has(packageNameFromPath(path))) continue;
-      problems.push(`missing:${path}`);
+      if (expectedMissingPackage(path, entry, installed, requested, satisfies)) problems.push(`missing:${path}`);
       continue;
     }
     if ((actual.version ?? "") !== (entry.version ?? "")) problems.push(`version:${path}`);

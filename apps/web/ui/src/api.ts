@@ -1,5 +1,5 @@
 import type { MockupDisplayStatus, MockupRecordStatus } from "../../server/src/jobDisplayStatus.js";
-import type { CompressionBatch, CompressionFilingMode, HistoryResult, UnfoldedPrint } from "./batchTypes";
+import type { CompressionBatch, CompressionFilingMode, PdfCompressionLevel, HistoryResult, UnfoldedPrint } from "./batchTypes";
 import type { NativeTextEvidence } from "./pages/nativeTextEvidence";
 import type { GlbTextureInfo } from "./pages/mockupGlbTexture";
 import type { StudioDownloadBody } from "./pages/mockupStillDownload";
@@ -768,9 +768,12 @@ export const api = {
   history: (query: string, signal?: AbortSignal) => fetchJson<HistoryResult>(`/api/history?${query}`, { signal }),
   compressions: () => request<{ items: CompressionBatch[]; unreadable_ids?: string[] }>("/api/compressions"),
   compression: (id: string, signal?: AbortSignal) => request<CompressionBatch>(`/api/compressions/${id}`, { signal }),
-  startCompression: (receipt: string, title?: string) => request<CompressionBatch>("/api/compressions/start", { method: "POST", body: JSON.stringify({ receipt, title }) }),
-  retryCompression: (id: string, expected_revision: number, file_ids: string[], mode?: CompressionFilingMode) =>
-    request<CompressionBatch>(`/api/compressions/${id}/retry`, { method: "POST", body: JSON.stringify({ expected_revision, file_ids, mode }) }),
+  compressionOptions: (signal?: AbortSignal) =>
+    fetchJson<{ manual_pdf_available: boolean }>("/api/compressions/options", { signal }),
+  startCompression: (receipt: string, title?: string, pdf_level?: PdfCompressionLevel) =>
+    request<CompressionBatch>("/api/compressions/start", { method: "POST", body: JSON.stringify({ receipt, title, pdf_level }) }),
+  retryCompression: (id: string, expected_revision: number, file_ids: string[], mode?: CompressionFilingMode, pdf_level?: PdfCompressionLevel) =>
+    request<CompressionBatch>(`/api/compressions/${id}/retry`, { method: "POST", body: JSON.stringify({ expected_revision, file_ids, mode, pdf_level }) }),
   deleteCompression: (id: string) => request<{ ok: boolean }>(`/api/compressions/${id}`, { method: "DELETE" }),
   requestUnfoldedPrint: (id: string) => request<MockupJob>(`/api/mockups/${id}/unfolded-print`, { method: "POST" }),
   uploads: () => request<PendingUploadReceipt[]>("/api/uploads"),

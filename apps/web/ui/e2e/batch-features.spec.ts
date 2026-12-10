@@ -46,6 +46,127 @@ test("压缩上传复用分片 receipt，刷新详情并只重试服务端允许
   await expect(page.getByRole("button", { name: /下载结果\s*ZIP/ })).toBeDisabled();
 });
 
+test("手动压缩滑杆在上传时可选，超限后可改档重压", async ({ page }, info) => {
+  await page.setViewportSize({ width: 1440, height: 1040 });
+  const current = batch();
+  const file = current.files[1];
+  Object.assign(file, { can_retry: false, can_adjust_pdf: true, pdf_level: 1, smallest_candidate_bytes: 12_500_000 });
+  const requests: unknown[] = [];
+  await page.route("**/api/compressions/options", route => route.fulfill({ json: { manual_pdf_available: true } }));
+  await page.route("**/api/compressions/start", async route => {
+    requests.push(route.request().postDataJSON());
+    await route.fulfill({ status: 202, json: current });
+  });
+  await page.route(`**/api/compressions/${id}`, route => route.fulfill({ json: current }));
+  await page.route(`**/api/compressions/${id}/retry`, async route => {
+    requests.push(route.request().postDataJSON());
+    Object.assign(file, { status: "succeeded", output_bytes: 8_000_000, reason: null, pdf_level: 9, can_adjust_pdf: undefined, key: "file-asset2" });
+    await route.fulfill({ status: 202, json: current });
+  });
+  await page.goto("/compress");
+  await page.getByLabel("选择压缩文件").setInputFiles([
+    { name: "工艺稿.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.4\n" + " ".repeat(25_000) + "%%EOF") },
+  ]);
+  await expect(page.getByRole("slider")).toHaveCount(0);
+  await page.getByRole("button", { name: "手动调节", exact: true }).click();
+  const slider = page.getByRole("slider", { name: "压缩力度" });
+  await expect(slider).toHaveAttribute("aria-valuenow", "5");
+  await slider.press("ArrowRight");
+  await expect(slider).toHaveAttribute("aria-valuenow", "6");
+  await slider.press("ArrowLeft");
+  const track = await page.locator('[data-slot="slider-track"]').boundingBox();
+  const thumb = await slider.boundingBox();
+  if (!track || !thumb) throw new Error("滑杆未显示");
+  await page.mouse.move(thumb.x + thumb.width / 2, thumb.y + thumb.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(track.x + track.width * .75, track.y + track.height / 2, { steps: 4 });
+  await page.mouse.up();
+  await expect(slider).toHaveAttribute("aria-valuenow", "7");
+  await slider.press("ArrowLeft");
+  await slider.press("ArrowLeft");
+  await page.screenshot({ path: info.outputPath("stirling-upload.png"), fullPage: true, animations: "disabled" });
+  const submit = page.getByRole("button", { name: "上传并压缩" });
+  await expect(submit).toHaveAttribute("data-variant", "default");
+  await expect(submit).toHaveAttribute("data-size", "lg");
+  await expect(submit).toHaveCSS("background-color", "rgb(128, 88, 152)");
+  await expect(submit).toHaveCSS("border-top-width", "0px");
+  const outside = await page.evaluate(() => {
+    const probe = document.createElement("div");
+    probe.className = "bg-primary";
+    document.body.append(probe);
+    const background = getComputedStyle(probe).backgroundColor;
+    probe.remove();
+    return background;
+  });
+  expect(outside).toBe("rgba(0, 0, 0, 0)");
+  await submit.click();
+  await expect(page).toHaveURL(`/compress/${id}`);
+  expect(requests[0]).toMatchObject({ pdf_level: 5 });
+  const row = page.getByRole("row").filter({ hasText: "检测报告.pdf" });
+  await expect(row.getByText("最小候选 12.50 MB")).toBeVisible();
+  await row.getByRole("button", { name: "调力度重压" }).click();
+  const dialog = page.getByRole("dialog", { name: "调力度重压" });
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toHaveCSS("position", "fixed");
+  const retrySlider = dialog.getByRole("slider", { name: "压缩力度" });
+  const retryButton = dialog.getByRole("button", { name: "重新压缩" });
+  await expect(retryButton).toBeDisabled();
+  await retrySlider.press("ArrowRight");
+  await expect(retrySlider).toHaveAttribute("aria-valuenow", "2");
+  await expect(retryButton).toBeDisabled();
+  await expect(dialog.getByText("请选择与上次力度不同的档位。")).toBeVisible();
+  await retrySlider.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(row.getByRole("button", { name: "调力度重压" })).toBeFocused();
+  await row.getByRole("button", { name: "调力度重压" }).click();
+  await retrySlider.press("End");
+  await expect(retrySlider).toHaveAttribute("aria-valuenow", "9");
+  await expect(dialog).toHaveCSS("opacity", "1");
+  await page.screenshot({ path: info.outputPath("stirling-retry.png"), fullPage: true });
+  await dialog.getByRole("button", { name: "重新压缩" }).click();
+  expect(requests[1]).toEqual({ expected_revision: 1, file_ids: ["asset2"], pdf_level: 9 });
+  await expect(row.getByRole("link", { name: "下载" })).toBeVisible();
+});
+
+test("窄屏压缩提示完整，高对比度下仍可用键盘改档", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.emulateMedia({ forcedColors: "active" });
+  await page.goto("/compress");
+  const input = page.getByLabel("选择压缩文件");
+  await input.setInputFiles({ name: "稿件.docx", mimeType: "application/octet-stream", buffer: Buffer.from("invalid") });
+  const alert = page.getByRole("alert").filter({ hasText: "支持 PDF、JPG、PNG 和 WebP。" });
+  await expect(alert).toBeVisible();
+  const title = alert.getByText("支持 PDF、JPG、PNG 和 WebP。");
+  const size = await title.evaluate(element => ({
+    width: element.clientWidth, height: element.clientHeight, scrollHeight: element.scrollHeight,
+  }));
+  expect(size.width).toBeGreaterThan(0);
+  expect(size.scrollHeight).toBeLessThanOrEqual(size.height + 1);
+
+  await input.setInputFiles({ name: "稿件.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.4") });
+  const upload = page.getByRole("button", { name: "上传并压缩" });
+  await upload.focus();
+  await expect(upload).toHaveCSS("outline-style", "solid");
+
+  const current = batch();
+  Object.assign(current.files[1], { can_adjust_pdf: true, can_retry: false, pdf_level: 1 });
+  await page.route(`**/api/compressions/${id}`, route => route.fulfill({ json: current }));
+  await page.goto(`/compress/${id}`);
+  await page.getByRole("button", { name: "调力度重压" }).click();
+  const dialog = page.getByRole("dialog", { name: "调力度重压" });
+  const slider = dialog.getByRole("slider");
+  await slider.press("End");
+  await expect(dialog.locator('[data-slot="slider-track"]')).toHaveCSS("border-top-style", "solid");
+  await expect(dialog.locator('[data-slot="slider-range"]')).toHaveCSS("border-top-width", "2px");
+  const cancel = dialog.getByRole("button", { name: "取消" });
+  const retry = dialog.getByRole("button", { name: "重新压缩" });
+  await page.keyboard.press("Tab");
+  await expect(cancel).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(retry).toBeFocused();
+  expect((await cancel.boundingBox())?.y).toBeLessThan((await retry.boundingBox())?.y ?? 0);
+});
+
 test("旧压缩失败单先检查再生成备案版，界面只提供合格结果下载", async ({ page }) => {
   const current = batch();
   const filing = current.files[1];
@@ -231,4 +352,20 @@ test("文件压缩在窄屏和深色主题可使用", async ({ page }, info) => 
   const width = await page.evaluate(() => ({ width: document.documentElement.scrollWidth, viewport: innerWidth }));
   expect(width.width).toBeLessThanOrEqual(width.viewport + 1);
   await page.screenshot({ path: info.outputPath("compression-mobile.png"), fullPage: true });
+
+  await page.route(`**/api/compressions/${id}`, route => route.fulfill({ json: batch() }));
+  await page.route(`**/api/compressions/${id}/files/file-asset1`, route =>
+    route.fulfill({ contentType: "application/pdf", body: "%PDF-1.4\n%%EOF" }));
+  await page.goto(`/compress/${id}`);
+  const row = page.getByRole("row").filter({ hasText: "实拍图.pdf" });
+  const action = row.getByRole("button", { name: "预览" });
+  await expect(action).toBeInViewport();
+  await expect(row.getByRole("link", { name: "下载" })).toBeInViewport();
+  await page.screenshot({ path: info.outputPath("compression-detail-mobile.png"), fullPage: true });
+  await action.click();
+  const dialog = page.getByRole("dialog", { name: "实拍图.pdf" });
+  await expect(dialog.getByTitle("压缩结果预览")).toHaveAttribute("src", /^blob:/);
+  await dialog.getByRole("button", { name: "关闭" }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(action).toBeFocused();
 });

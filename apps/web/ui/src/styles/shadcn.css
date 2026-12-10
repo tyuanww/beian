@@ -1,0 +1,40 @@
+@import "tailwindcss/theme.css" layer(shadcn-theme);
+@import "tw-animate-css";
+
+@source "../ui";
+@source "../pages/compressionUi.tsx";
+
+@theme inline {
+  --color-background: var(--surface);
+  --color-foreground: var(--ink);
+  --color-card: var(--surface);
+  --color-card-foreground: var(--ink);
+  --color-primary: var(--accent);
+  --color-primary-foreground: var(--compression-on-primary);
+  --color-secondary: var(--col);
+  --color-secondary-foreground: var(--ink);
+  --color-muted: var(--col);
+  --color-muted-foreground: var(--muted);
+  --color-accent: var(--accent-soft);
+  --color-accent-foreground: var(--ink);
+  --color-border: var(--line);
+  --color-input: var(--line);
+  --color-ring: var(--focus);
+  --color-destructive: var(--compression-error);
+  --radius-md: 10px;
+  --radius-lg: 12px;
+  --radius-xl: var(--radius);
+  --text-xs: max(13px, calc(var(--ui-font) * .75));
+  --text-sm: max(13px, calc(var(--ui-font) * .875));
+  --text-lg: calc(var(--ui-font) * 1.125);
+}
+
+@custom-variant dark (&:where(html[data-theme="dark"], html[data-theme="dark"] *));
+
+:where(.compression-page, .compression-portal) {
+  *, ::before, ::after { border: 0 solid var(--line); }
+  button { background: transparent; color: inherit; }
+  a { color: inherit; text-decoration: inherit; }
+
+  @tailwind utilities source(none);
+}
