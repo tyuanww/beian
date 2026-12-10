@@ -121,8 +121,9 @@ function requestedPaths(expected, installed) {
   const paths = new Set();
   for (const [path, entry] of Object.entries(expected)) {
     if (isInstalledPackagePath(path) && !Object.hasOwn(installed, path)) continue;
-    for (const key of ["dependencies", "optionalDependencies"]) {
+    for (const key of ["dependencies", "optionalDependencies", "peerDependencies"]) {
       for (const name of Object.keys(entry[key] ?? {})) {
+        if (key === "peerDependencies" && entry.peerDependenciesMeta?.[name]?.optional === true) continue;
         const dependency = dependencyPath(expected, path, name);
         if (dependency) paths.add(dependency);
       }
