@@ -397,6 +397,9 @@ async function installSyntheticApi(page: Page, state: SyntheticApi) {
       if (method === "GET" && (path === "/api/status" || path === "/api/health")) {
         return json(route, { ok: true, version: "0.0.0.0", jobs: {} });
       }
+      if (method === "GET" && path === "/api/compressions/options") {
+        return json(route, { manual_pdf_available: false });
+      }
       if (method === "GET" && path === "/api/compressions") {
         return json(route, { items: [], unreadable_ids: [] });
       }

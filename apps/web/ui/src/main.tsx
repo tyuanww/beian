@@ -7,6 +7,8 @@ import { AppearanceRoot } from "./chrome/AppearanceRoot";
 import "./styles/tokens.css";
 import "./styles/app.css";
 import "./styles/batch.css";
+import "./styles/shadcn.css";
+import "./styles/compression.css";
 
 applyAppearance(
   loadAppearance(),

@@ -1,3 +1,5 @@
+import type { PdfCompressionLevel } from "./compressionLevels.js";
+export { isPdfCompressionLevel, type PdfCompressionLevel } from "./compressionLevels.js";
 import {
   COMPRESSION_MAX_MANUAL_RETRIES,
   COMPRESSION_POLICY_VERSION,
@@ -22,7 +24,6 @@ export type CompressionFileStatus =
 export type CompressionBatchStatus = "queued" | "running" | "done" | "partial" | "failed";
 
 export type CompressionFilingMode = "check_filing" | "filing";
-
 export function isCompressionFilingMode(value: unknown): value is CompressionFilingMode {
   return value === "check_filing" || value === "filing";
 }
@@ -118,6 +119,7 @@ function compressionReasonMessage(reason: string | null): string | null {
     retry_interval: "距离上次重试还不到 30 秒",
     capability_unchanged: "策略和工具能力没有变化，这次不能重试",
     not_retryable: "这份文件不能重试",
+    pdf_level_unchanged: "所选档位和上次力度相同，请另选一档",
     file_unknown: "要重试的文件不在这批里",
     executor_fence: "上一次执行是否已经结束还不能确认",
   };
@@ -159,19 +161,20 @@ export function evaluateCompressionRetry(
   file: RetryFileState,
   nowMs: number,
   capability: RetryCapability,
+  changedPdfLevel = false,
 ): { ok: true } | { ok: false; reason: string } {
   if (!FAIL_TERMINAL.has(file.status)) return { ok: false, reason: "not_retryable" };
   const klass = COMPRESSION_REASON_CLASS[file.reason || ""] || "never";
   if (klass === "never") return { ok: false, reason: file.reason || "not_retryable" };
   if (file.manual_retries >= COMPRESSION_MAX_MANUAL_RETRIES) return { ok: false, reason: "retry_exhausted" };
-  if (file.last_retry_at) {
+  if (file.last_retry_at && !changedPdfLevel) {
     const elapsed = nowMs - Date.parse(file.last_retry_at);
     if (!Number.isFinite(elapsed) || elapsed < COMPRESSION_RETRY_INTERVAL_MS) {
       return { ok: false, reason: "retry_interval" };
     }
   }
   if (
-    klass === "capability" &&
+    klass === "capability" && !(changedPdfLevel && file.reason === "unmet_target") &&
     capability.toolGeneration === file.tool_generation &&
     capability.policyFingerprint === file.policy_fingerprint
   ) {
@@ -272,11 +275,14 @@ export type PdfDecision = {
  * 空签名域、Stamp 和印章图不构成签名。判断不明则不重写。
  * 小于 10_000_000 字节且可读的原件按原字节直出，包括已签名或限制修改的文件。
  */
-export function decidePdf(inspection: PdfInspection): PdfDecision {
+export function decidePdf(inspection: PdfInspection, manual = false): PdfDecision {
   if (inspection.passwordRequired) return { status: "unsupported", reason: "password_required", rewrite: false };
   if (inspection.checkError || !inspection.readable) return { status: "unsupported", reason: "corrupt", rewrite: false };
   if (inspection.checkWarning) return { status: "failed", reason: "qpdf_warning_unapproved", rewrite: false };
-  if (pdfUnderTarget(inspection.bytes)) return { status: "passthrough", reason: null, rewrite: false };
+  if (pdfUnderTarget(inspection.bytes) &&
+      (!manual || inspection.signatureUnknown || inspection.filledSignatures > 0 || inspection.docMdp)) {
+    return { status: "passthrough", reason: null, rewrite: false };
+  }
   if (inspection.signatureUnknown) return { status: "failed", reason: "signature_unknown", rewrite: false };
   if (inspection.filledSignatures > 0) return { status: "unsupported", reason: "signature_over_limit", rewrite: false };
   if (inspection.docMdp) return { status: "unsupported", reason: "modification_restricted", rewrite: false };
@@ -310,6 +316,8 @@ export type PublicCompressionFile = {
   filing_action?: "check" | "generate";
   output_variant?: "filing";
   smallest_candidate_bytes?: number;
+  pdf_level?: PdfCompressionLevel;
+  can_adjust_pdf?: true;
 };
 
 export type PublicCompressionBatch = {
@@ -364,6 +372,8 @@ export function publicCompressionFile(
     can_retry: input.can_retry,
     key: isDownloadableCompressionStatus(input.status) ? input.key : null,
     target_bytes: input.media_type === "application/pdf" ? PDF_TARGET_BYTES : null,
+    ...(input.pdf_level !== undefined ? { pdf_level: input.pdf_level } : {}),
+    ...(input.can_adjust_pdf ? { can_adjust_pdf: true } : {}),
     ...(input.filing_action ? { filing_action: input.filing_action } : {}),
     ...(input.output_variant ? { output_variant: input.output_variant } : {}),
     ...(input.smallest_candidate_bytes !== undefined ? { smallest_candidate_bytes: input.smallest_candidate_bytes } : {}),

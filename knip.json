@@ -3,6 +3,7 @@
   "ignoreDependencies": ["@ant-design/cli"],
   "workspaces": {
     ".": {
+      "ignoreDependencies": ["@types/react"],
       "entry": [
         "scripts/pregate-lane.mjs!",
         "scripts/quality/check-complexity.mjs!",
@@ -43,6 +44,7 @@
       ]
     },
     "apps/web/ui": {
+      "ignoreDependencies": ["tailwindcss", "tw-animate-css"],
       "entry": [
         "src/main.tsx!",
         "vite.config.ts!",

@@ -77,6 +77,8 @@ type PublicBatch = {
     reason: string | null;
     message: string | null;
     can_retry: boolean;
+    pdf_level?: number;
+    can_adjust_pdf?: true;
     filing_action?: "check" | "generate";
     output_variant?: "filing";
     smallest_candidate_bytes?: number;
@@ -100,7 +102,7 @@ async function fetchBatch(id: string, owner: string): Promise<PublicBatch> {
   return await response.json() as PublicBatch;
 }
 
-function postRetry(id: string, owner: string, body: { expected_revision: number; file_ids?: string[]; mode?: string }) {
+function postRetry(id: string, owner: string, body: { expected_revision: number; file_ids?: string[]; mode?: string; pdf_level?: number }) {
   return app.request(`/api/compressions/${id}/retry`, {
     method: "POST",
     headers: { ...auth(owner), "content-type": "application/json" },
@@ -383,6 +385,68 @@ describe("compression http", () => {
     assert.equal(done.files[0].output_variant, undefined);
     assert.equal(done.files[0].key, null);
     assert.equal((await postRetry(id, owner, { ...generate, expected_revision: done.revision })).status, 409);
+  });
+
+  it("applies the requested PDF level to a frozen original and changes it only on an eligible retry", async () => {
+    const owner = "ou_manual_pdf";
+    const source = pdf("original");
+    const receipt = await stage(owner, [
+      { field: "asset1", name: "稿件.pdf", buf: source },
+      { field: "asset2", name: "图.jpg", buf: jpeg() },
+    ]);
+    const options = () => app.request("/api/compressions/options", { headers: auth(owner) });
+    const submit = (pdf_level: unknown) => app.request("/api/compressions/start", {
+      method: "POST",
+      headers: { ...auth(owner), "content-type": "application/json" },
+      body: JSON.stringify({ receipt: receipt.id, pdf_level }),
+    });
+    assert.deepEqual(await (await options()).json(), { manual_pdf_available: false });
+    assert.equal((await submit(5)).status, 503);
+    setCompressionCapabilityForTest({ ...ready(), stirling: { jar: "/test.jar", java: "/java" } });
+    assert.deepEqual(await (await options()).json(), { manual_pdf_available: true });
+    assert.equal((await submit("5")).status, 400);
+    assert.equal((await submit(10)).status, 400);
+    const calls: Array<number | undefined> = [];
+    setCompressionExecutorForTest(async (request) => {
+      if (request.file.media_type !== "application/pdf") return passthrough();
+      assert.deepEqual(readFileSync(request.sourcePath), source);
+      calls.push(request.file.pdf_level);
+      if (request.file.pdf_level === 1) {
+        return { status: "unmet_target", reason: "unmet_target", publish: "none", smallest_candidate_bytes: 12_345_678 };
+      }
+      mkdirSync(dirname(request.outputPath), { recursive: true });
+      writeFileSync(request.outputPath, pdf("compressed"));
+      return { status: "succeeded", reason: null, publish: "output" };
+    });
+    const start = await submit(1);
+    assert.equal(start.status, 202);
+    const { id } = await start.json() as PublicBatch;
+    await compressionSettled();
+    const oversized = await fetchBatch(id, owner);
+    assert.equal(oversized.files[0].can_retry, false);
+    assert.equal(oversized.files[0].can_adjust_pdf, true);
+    assert.equal(oversized.files[0].smallest_candidate_bytes, 12_345_678);
+    assert.equal(oversized.files[0].key, null);
+    assert.equal(oversized.files[1].pdf_level, undefined);
+    const change = { expected_revision: oversized.revision, file_ids: ["asset1"], pdf_level: 9 };
+    for (const pdf_level of [1, 2, 3]) {
+      const same = await postRetry(id, owner, { ...change, pdf_level });
+      assert.equal(same.status, 409);
+      assert.equal((await same.json() as { reason?: string }).reason, "pdf_level_unchanged");
+    }
+    assert.equal((await fetchBatch(id, owner)).revision, oversized.revision);
+    assert.equal(readCompressionBatch(id)?.files[0].manual_retries, 0);
+    assert.equal((await postRetry(id, "ou_other_manual", change)).status, 403);
+    assert.equal((await postRetry(id, owner, change)).status, 202);
+    await compressionSettled();
+    assert.equal((await postRetry(id, owner, change)).status, 200);
+    const done = await fetchBatch(id, owner);
+    assert.equal(done.files[0].pdf_level, 9);
+    assert.equal(done.files[0].can_adjust_pdf, undefined);
+    const result = await app.request(`/api/compressions/${id}/files/${done.files[0].key}`, { headers: auth(owner) });
+    assert.equal(result.status, 200);
+    assert.deepEqual(Buffer.from(await result.arrayBuffer()), pdf("compressed"));
+    assert.deepEqual(calls, [1, 9]);
   });
 
   it("downloads a published file, zips only successes, and drains a lease before delete", async () => {

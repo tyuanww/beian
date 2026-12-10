@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import type { Readable } from "node:stream";
+import { samePdfCompressionProfile } from "./compressionLevels.js";
 import { assessCapability } from "./compressionProbe.js";
 import { executeCompressionFile, type CompressionExecuteResult } from "./compressionExecute.js";
 import {
@@ -13,6 +14,7 @@ import {
   isFilingCompressionOutput,
   publicCompressionFile,
   type CompressionFilingMode,
+  type PdfCompressionLevel,
   type PublicCompressionBatch,
 } from "./compressionModel.js";
 import {
@@ -271,7 +273,7 @@ export function toPublicCompression(
   const capability = assessCapability();
   const manage = viewer.admin || viewer.id === batch.owner_id;
   const fence = writerLiveness(batch) === "unknown";
-  const canRequestFiling = manage && batch.writer.state === "idle" &&
+  const canRequestChange = manage && batch.writer.state === "idle" &&
     batch.status !== "queued" && batch.status !== "running" && batch.delete_state === "none";
   return {
     id: batch.id,
@@ -285,13 +287,18 @@ export function toPublicCompression(
     policy_version: batch.policy_version,
     files: batch.files.map((file) => {
       const ready = compressionFileReady(file.media_type, capability);
-      const decision = evaluateCompressionRetry(file, nowFn(), {
+      const now = nowFn();
+      const retryCapability = {
         policyFingerprint: capability.policyFingerprint,
         toolGeneration: capability.toolGeneration,
         ready,
         executorFence: fence,
-      });
-      const filing = canRequestFiling && ready ? eligibleCompressionFilingMode(file) : undefined;
+      };
+      const decision = evaluateCompressionRetry(file, now, retryCapability);
+      const filing = canRequestChange && ready ? eligibleCompressionFilingMode(file) : undefined;
+      const canAdjust = canRequestChange && ready && capability.stirling &&
+        file.media_type === "application/pdf" && file.status === "unmet_target" && file.reason === "unmet_target" &&
+        evaluateCompressionRetry(file, now, retryCapability, true).ok;
       return publicCompressionFile({
         id: file.id,
         name: file.name,
@@ -304,7 +311,10 @@ export function toPublicCompression(
           ? "这份 PDF 未检测到可移除的 Illustrator 编辑数据。"
           : undefined,
         key: compressionFileKey(file.id),
-        can_retry: manage && decision.ok && (!shouldResumeFiling(file) || ready),
+        can_retry: manage && decision.ok && (!shouldResumeFiling(file) || ready) &&
+          (file.pdf_level === undefined || Boolean(capability.stirling)),
+        pdf_level: file.pdf_level,
+        can_adjust_pdf: canAdjust ? true : undefined,
         filing_action: filing === "filing" ? "generate" : filing === "check_filing" ? "check" : undefined,
         output_variant: isFilingCompressionOutput(file) ? "filing" : undefined,
         smallest_candidate_bytes: file.status === "unmet_target" ? file.smallest_candidate_bytes : undefined,
@@ -652,12 +662,13 @@ export function retryCompressionBatch(
   expectedRevision: number,
   fileIds?: string[],
   mode?: CompressionFilingMode,
+  pdfLevel?: PdfCompressionLevel,
 ): { replay: boolean; batch: CompressionBatchRecord } {
   if (!isTid(id)) throw compressionProblem("compression_not_found");
   const batch = readCompressionBatch(id);
   if (!batch || compressionHasTombstone(id)) throw compressionProblem("compression_not_found");
   if (!Number.isInteger(expectedRevision) || expectedRevision < 1) throw compressionProblem("compression_query_invalid");
-  if (mode && fileIds?.length !== 1) throw compressionProblem("compression_query_invalid");
+  if ((mode || pdfLevel !== undefined) && fileIds?.length !== 1) throw compressionProblem("compression_query_invalid");
   const requested = (fileIds && fileIds.length ? fileIds : batch.files.filter((file) =>
     file.status === "unmet_target" || file.status === "unsupported" || file.status === "failed").map((file) => file.id)
   ).slice();
@@ -666,7 +677,7 @@ export function retryCompressionBatch(
   }
   const filesKey = requested.slice().sort().join(",");
   const prior = batch.retry_log.find((item) =>
-    item.expected_revision === expectedRevision && item.files_key === filesKey && item.mode === mode);
+    item.expected_revision === expectedRevision && item.files_key === filesKey && item.mode === mode && item.pdf_level === pdfLevel);
   if (prior) return { replay: true, batch };
   if (batch.revision !== expectedRevision) throw compressionProblem("compression_revision_conflict");
   if (batch.status === "queued" || batch.status === "running" || batch.writer.state !== "idle" || batch.delete_state !== "none") {
@@ -683,9 +694,19 @@ export function retryCompressionBatch(
     if (mode) {
       if (eligibleCompressionFilingMode(file) !== mode) throw compressionProblem("compression_retry_rejected", "not_retryable");
     }
-    if ((mode || shouldResumeFiling(file)) && blocker) {
+    if (pdfLevel !== undefined && (file.media_type !== "application/pdf" ||
+        file.status !== "unmet_target" || file.reason !== "unmet_target")) {
+      throw compressionProblem("compression_retry_rejected", "not_retryable");
+    }
+    if (pdfLevel !== undefined && samePdfCompressionProfile(file.pdf_level, pdfLevel)) {
+      throw compressionProblem("compression_retry_rejected", "pdf_level_unchanged");
+    }
+    if ((mode || pdfLevel !== undefined || shouldResumeFiling(file)) && blocker) {
       if (blocker === "disk_space") throw compressionProblem(blocker);
       throw compressionProblem("compression_retry_rejected", blocker);
+    }
+    if (!mode && (pdfLevel !== undefined || file.pdf_level !== undefined) && !capability.stirling) {
+      throw compressionProblem("dependency_missing");
     }
     if (!mode) {
       const decision = evaluateCompressionRetry(file, nowFn(), {
@@ -693,7 +714,7 @@ export function retryCompressionBatch(
         toolGeneration: capability.toolGeneration,
         ready: blocker === null,
         executorFence,
-      });
+      }, pdfLevel !== undefined);
       if (!decision.ok) throw compressionProblem("compression_retry_rejected", decision.reason);
     }
   }
@@ -702,11 +723,13 @@ export function retryCompressionBatch(
     discardCompressionOutput(batch.id, file.id);
     if (mode) {
       file.pdf_action = mode;
+      delete file.pdf_level;
     } else {
       if (!shouldResumeFiling(file)) {
         delete file.pdf_action;
         delete file.has_illustrator_edit_data;
       }
+      if (pdfLevel !== undefined) file.pdf_level = pdfLevel;
       file.manual_retries += 1;
       file.last_retry_at = when;
     }
@@ -723,7 +746,7 @@ export function retryCompressionBatch(
   }
   batch.policy_fingerprint = capability.policyFingerprint;
   batch.attempt += 1;
-  batch.retry_log.push({ expected_revision: expectedRevision, files_key: filesKey, attempt: batch.attempt, ...(mode ? { mode } : {}) });
+  batch.retry_log.push({ expected_revision: expectedRevision, files_key: filesKey, attempt: batch.attempt, ...(mode ? { mode } : {}), ...(pdfLevel !== undefined ? { pdf_level: pdfLevel } : {}) });
   batch.writer = idleWriter();
   batch.revision += 1;
   saveCompressionBatch(batch);

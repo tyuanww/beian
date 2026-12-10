@@ -26,6 +26,7 @@ type CompressionSupervisor =
 
 export type CompressionCapability = CompressionSupervisor & {
   toolsReady: boolean;
+  stirling?: { jar: string; java: string };
   missing: string[];
   diskFreeBytes: number;
   toolGeneration: string;
@@ -40,6 +41,32 @@ export type CompressionCapability = CompressionSupervisor & {
 
 /** PDF 结构优化依赖固定的 qpdf 发行版本，避免 PATH 漂移改变产物语义。 */
 export const QPDF_REQUIRED_VERSION = "12.4.2";
+
+const STIRLING_JAR_SHA256 = "923209c68e053e64638699d4953ae9647466fd465faaf6050ef49d6a2fc8377e";
+let checkedStirling: { key: string; valid: boolean } | undefined;
+
+function stirlingTools(): CompressionCapability["stirling"] {
+  const configured = process.env.BEIAN_STIRLING_OPTIMIZER_JAR;
+  if (!configured || !isAbsolute(configured)) return undefined;
+  const java = resolveExecutable(process.env.BEIAN_STIRLING_JAVA || "java");
+  if (!java) return undefined;
+  try {
+    const stat = statSync(configured);
+    if (!stat.isFile() || stat.size !== 40_360_434) return undefined;
+    const key = JSON.stringify([configured, stat.size, stat.mtimeMs, stat.ctimeMs, stat.ino]);
+    if (checkedStirling?.key !== key) {
+      const hash = createHash("sha256").update(readFileSync(configured)).digest("hex");
+      checkedStirling = { key, valid: hash === STIRLING_JAR_SHA256 };
+    }
+    if (!checkedStirling.valid) return undefined;
+    const run = spawnSync(java, ["-version"], { encoding: "utf8", timeout: 3_000, windowsHide: true });
+    const version = /version\s+"(\d+)/.exec(run.stderr || run.stdout || "");
+    if (run.status !== 0 || !version || Number(version[1]) < 25) return undefined;
+    return { java, jar: configured };
+  } catch {
+    return undefined;
+  }
+}
 
 let override: CompressionCapability | null = null;
 let cached: { at: number; value: CompressionCapability } | null = null;
@@ -222,6 +249,7 @@ export function assessCapabilityNow(): CompressionCapability {
     toolsReady: decision.budget === "enforced" && missing.length === 0 && disk >= COMPRESSION_REQUIRED_FREE_BYTES,
     missing,
     diskFreeBytes: disk,
+    stirling: decision.budget === "enforced" ? stirlingTools() : undefined,
     toolGeneration: toolGenerationOf({ mechanism: decision.mechanism, ...versions }),
     policyFingerprint: compressionPolicyFingerprint(),
     versions,

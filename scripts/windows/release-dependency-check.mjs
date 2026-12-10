@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join, resolve } from "node:path";
 
 const MANIFEST_PATHS = [
   "package.json",
@@ -128,9 +129,28 @@ function requestedNames(expected, installed) {
   return names;
 }
 
+function bundledNpmSemver() {
+  const nodeDirectory = dirname(realpathSync(process.execPath));
+  const dependency = "node_modules/npm/node_modules/semver";
+  const candidates = [join(nodeDirectory, dependency), resolve(nodeDirectory, "..", "lib", dependency)];
+  const semver = candidates.find((path) => existsSync(join(path, "package.json")));
+  if (!semver) throw new Error("semver was not found in the active Node distribution's bundled npm");
+  return createRequire(import.meta.url)(semver).satisfies;
+}
+
+function expectedMissingPackage(path, entry, installed, requested, satisfies) {
+  if (!appliesToThisPlatform(entry)) return false;
+  const parentIndex = path.lastIndexOf("/node_modules/");
+  const parent = parentIndex < 0 ? "" : path.slice(0, parentIndex);
+  if (isInstalledPackagePath(parent) && !installed[parent]) return false;
+  if (entry.optional !== true) return true;
+  return requested.has(packageNameFromPath(path)) &&
+    (!entry.engines?.node || satisfies(process.version, entry.engines.node, { includePrerelease: true }));
+}
+
 // Compare npm's hidden lockfile (written by `npm ci` into node_modules) with the
 // target revision's package-lock.json. Every lock entry that applies to this
-// OS/CPU must be installed with the same version/resolved/integrity/link; an
+// OS/CPU, Node and install mode must match version/resolved/integrity/link; an
 // installed entry the target lock does not know is an unverified graph.
 function installedProblems(directoryInput, rootInput, revisionInput) {
   const directory = resolve(directoryInput);
@@ -142,14 +162,13 @@ function installedProblems(directoryInput, rootInput, revisionInput) {
   const installed = hidden.packages ?? {};
   const problems = [];
   const requested = requestedNames(expected, installed);
+  let compareEngine;
+  const satisfies = (...args) => (compareEngine ??= bundledNpmSemver())(...args);
   for (const [path, entry] of Object.entries(expected)) {
     if (!isInstalledPackagePath(path)) continue;
     const actual = installed[path];
     if (!actual) {
-      if (!appliesToThisPlatform(entry)) continue;
-      const optional = entry.optional === true || entry.devOptional === true;
-      if (optional && !requested.has(packageNameFromPath(path))) continue;
-      problems.push(`missing:${path}`);
+      if (expectedMissingPackage(path, entry, installed, requested, satisfies)) problems.push(`missing:${path}`);
       continue;
     }
     if ((actual.version ?? "") !== (entry.version ?? "")) problems.push(`version:${path}`);

@@ -136,7 +136,7 @@ import {
   recoverCompressionJobs,
   retryCompressionBatch,
 } from "./compressionRuntime.js";
-import type { CompressionFilingMode } from "./compressionModel.js";
+import type { CompressionFilingMode, PdfCompressionLevel } from "./compressionModel.js";
 
 const MERGE_ALLOW = new Set([
   "hits",
@@ -425,8 +425,8 @@ export function enqueueCompression(id: string): void {
   pumpCompressionQueue();
 }
 
-export function retryCompression(id: string, expectedRevision: number, fileIds?: string[], mode?: CompressionFilingMode) {
-  return retryCompressionBatch(id, expectedRevision, fileIds, mode);
+export function retryCompression(id: string, expectedRevision: number, fileIds?: string[], mode?: CompressionFilingMode, pdfLevel?: PdfCompressionLevel) {
+  return retryCompressionBatch(id, expectedRevision, fileIds, mode, pdfLevel);
 }
 
 export function removeCompression(id: string) {

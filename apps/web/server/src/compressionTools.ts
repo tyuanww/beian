@@ -11,6 +11,7 @@ import {
   qpdfLosslessArgs,
   type CompressionFileStatus,
   type PdfInspection,
+  type PdfCompressionLevel,
 } from "./compressionModel.js";
 import {
   COMPRESSION_POLICY,
@@ -21,6 +22,7 @@ import {
 } from "./compressionPolicy.js";
 import { isFile, pdfboxJar, qpdfVersionMatches, resolveExecutable, type CompressionCapability } from "./compressionProbe.js";
 import { hashFile, type CompressionFileRecord } from "./compressionStore.js";
+import { PDF_COMPRESSION_IMAGE_OPTIONS } from "./compressionLevels.js";
 import type { CompressionExecuteResult } from "./compressionExecute.js";
 
 const TOOL_DIR = join(dirname(fileURLToPath(import.meta.url)), "../tools/compression");
@@ -54,7 +56,7 @@ type ResolvedJob = JobRequest & {
 };
 
 type ToolStop = { stop: CompressionJobResult };
-type ToolOk = { status: number; stdout: string };
+type ToolOk = { status: number; stdout: string; stderr: string };
 
 export function imageWorkerCommand(input: string, output: string, media: CompressionMediaType, policy: CompressionPolicySnapshot = COMPRESSION_POLICY): string[] {
   return [process.execPath, WORKER, "--input", input, "--output", output, "--media", media, "--max-pixels", String(policy.max_image_pixels), "--max-decode-bytes", String(policy.max_image_decode_bytes)];
@@ -64,6 +66,15 @@ export function javaHelperCommand(java: string, jar: string, mode: string, args:
   const heap = Math.max(1, Math.floor(policy.java_xmx_bytes / (1024 * 1024)));
   const limits = [policy.max_pdf_pages, policy.max_pdf_objects, policy.max_form_depth, policy.max_image_pixels, policy.max_image_decode_bytes, policy.max_decode_stream_bytes].join(",");
   return [java, `-Xmx${heap}m`, "-cp", jar, "--source", "17", JAVA_SOURCE, mode, ...args, limits];
+}
+
+function stirlingCommand(tools: NonNullable<CompressionCapability["stirling"]>, level: PdfCompressionLevel, request: ResolvedJob, candidate: string): string[] {
+  const heap = Math.floor(request.policy.java_xmx_bytes / (1024 * 1024));
+  const image = PDF_COMPRESSION_IMAGE_OPTIONS[level];
+  return [tools.java, `-Xmx${heap}m`, `-Djava.io.tmpdir=${dirname(candidate)}`, "-jar", tools.jar,
+    request.sourcePath, "--optimize", "--keep-private-data",
+    ...(image ? ["--image-dpi", String(image[0]), "--image-quality", image[1]] : []),
+    "-o", candidate, "--timeout", String(Math.ceil(request.policy.pdf_max_ms / 1000))];
 }
 
 export function containArgs(command: string[], workDir?: string, policy: CompressionPolicySnapshot = COMPRESSION_POLICY): string[] {
@@ -188,7 +199,7 @@ function runContained(command: string[], request: Pick<ResolvedJob, "signal" | "
         finish({ stop: none("failed", "platform_budget_unavailable") });
         return;
       }
-      finish({ status: status ?? 1, stdout });
+      finish({ status: status ?? 1, stdout, stderr });
     });
   });
 }
@@ -241,6 +252,12 @@ function javaStop(status: number): CompressionJobResult | null {
   return none("failed", "interrupted");
 }
 
+function stirlingStop(result: ToolOk): CompressionJobResult | null {
+  if (result.status === 0) return null;
+  const ranOutOfMemory = /needs more memory to optimize than is available|OutOfMemoryError/i.test(result.stderr);
+  return none("failed", ranOutOfMemory ? "resource_limit" : "content_invalid");
+}
+
 function finishPdfCandidate(candidate: string, request: ResolvedJob): CompressionJobResult {
   renameSync(candidate, request.outputPath);
   return { status: "succeeded", reason: null, publish: "output" };
@@ -279,7 +296,9 @@ async function executeFilingPdf(
 
 async function executePdf(request: ResolvedJob): Promise<CompressionJobResult> {
   const policy = request.policy;
-  if (request.file.pdf_action) {
+  const manualLevel = request.file.pdf_level;
+  if (manualLevel !== undefined && !request.capability.stirling) return none("failed", "dependency_missing");
+  if (request.file.pdf_action || manualLevel !== undefined) {
     try {
       if (hashFile(request.sourcePath) !== request.file.sha256) return none("failed", "content_invalid");
     } catch {
@@ -313,7 +332,10 @@ async function executePdf(request: ResolvedJob): Promise<CompressionJobResult> {
   if (typeof pages !== "number") return pages;
   if (pages > policy.max_pdf_pages) return none("failed", "resource_limit");
   const inputBytes = statSync(request.sourcePath).size;
-  if (pdfUnderTarget(inputBytes)) return { status: "passthrough", reason: null, publish: "copy_source" };
+  const belowTarget = pdfUnderTarget(inputBytes);
+  if (belowTarget && (manualLevel === undefined || encryptedResult.encrypted)) {
+    return { status: "passthrough", reason: null, publish: "copy_source" };
+  }
   if (encryptedResult.encrypted) return none("unsupported", "password_required");
 
   const javaBin = java;
@@ -349,7 +371,8 @@ async function executePdf(request: ResolvedJob): Promise<CompressionJobResult> {
     stampAnnotations: info.stampAnnotations || 0,
     checkWarning: false,
     checkError: false,
-  });
+  }, manualLevel !== undefined);
+  if (decision.status === "passthrough") return { status: "passthrough", reason: null, publish: "copy_source" };
   if (!decision.rewrite) return none(decision.status, decision.reason || "content_invalid");
   const hasIllustratorEditData = info.hasIllustratorEditData === true;
   if (request.file.pdf_action === "check_filing") {
@@ -368,14 +391,25 @@ async function executePdf(request: ResolvedJob): Promise<CompressionJobResult> {
   let smallestCandidate: number | undefined;
   let roundIndex = 0;
   mkdirSync(dirname(request.outputPath), { recursive: true });
-  for (const round of pdfRoundPlan(policy)) {
+  const rounds = manualLevel === undefined
+    ? pdfRoundPlan(policy)
+    : [{ kind: "stirling" as const, level: manualLevel }];
+  for (const round of rounds) {
     if (request.signal.aborted) return none("failed", "timed_out");
     if (Date.now() - started >= policy.pdf_max_ms) return none("failed", "attempt_budget");
-    const candidate = `${request.outputPath}.r${roundIndex}`;
+    const candidate = `${request.outputPath}.r${roundIndex}${round.kind === "stirling" ? ".pdf" : ""}`;
+    if (round.kind === "stirling") rmSync(candidate, { force: true });
     roundIndex += 1;
-    const command = round.kind === "lossless"
-      ? [qpdf, ...qpdfLosslessArgs(request.sourcePath, candidate)]
-      : javaHelperCommand(javaBin, jar, "recompress", [request.sourcePath, candidate, String(round.quality)], policy);
+    let command: string[];
+    if (round.kind === "stirling") {
+      const stirling = request.capability.stirling;
+      if (!stirling) return none("failed", "dependency_missing");
+      command = stirlingCommand(stirling, round.level, request, candidate);
+    } else if (round.kind === "lossless") {
+      command = [qpdf, ...qpdfLosslessArgs(request.sourcePath, candidate)];
+    } else {
+      command = javaHelperCommand(javaBin, jar, "recompress", [request.sourcePath, candidate, String(round.quality)], policy);
+    }
     const ran = await runContained(command, request, dirname(request.outputPath));
     if (isStop(ran)) {
       rmSync(candidate, { force: true });
@@ -388,7 +422,7 @@ async function executePdf(request: ResolvedJob): Promise<CompressionJobResult> {
         continue;
       }
     } else {
-      const helperStop = javaStop(ran.status);
+      const helperStop = round.kind === "stirling" ? stirlingStop(ran) : javaStop(ran.status);
       if (helperStop) {
         rmSync(candidate, { force: true });
         return helperStop;
@@ -436,7 +470,13 @@ async function executePdf(request: ResolvedJob): Promise<CompressionJobResult> {
       if (!oversize && round.kind === "quality" && (candidatePages !== pages || !sameBoxes)) return none("failed", "content_invalid");
       continue;
     }
-    if (!oversize) return finishPdfCandidate(candidate, request);
+    if (!oversize) {
+      if (round.kind === "stirling" && size >= inputBytes) {
+        rmSync(candidate, { force: true });
+        return { status: "passthrough", reason: null, publish: "copy_source" };
+      }
+      return finishPdfCandidate(candidate, request);
+    }
     smallestCandidate = size;
     rmSync(candidate, { force: true });
   }
