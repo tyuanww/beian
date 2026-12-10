@@ -115,6 +115,9 @@ export function structureIssueCopy(
   const input = job.structure_input;
   const reason = job.structure_code && SOURCE_SCAN_REASONS.get(job.structure_code);
   if (desk && input?.source_scan === "unavailable") return REUPLOAD_STRUCTURE_SOURCE;
+  if (desk && input?.source_scan === "available" && job.structure_code === "structure_limit_exceeded") {
+    return "刀版候选超出结构上限。可以用这单的原稿重新识别。";
+  }
   if (desk && input?.source_scan === "available" && reason) return `所选图层${reason}`;
   if (desk && input?.source_scan === "attempted" && reason) {
     const next = structureInputLayers(input).candidates.length

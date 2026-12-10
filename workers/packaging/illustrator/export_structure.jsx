@@ -103,6 +103,18 @@ function configuredAssignment(config, groupName, key) {
     return exactAssignment("packaging:" + mapping[key]);
 }
 
+function explicitProductionRole(note, name) {
+    note = String(note || "").toLowerCase();
+    name = String(name || "").toLowerCase();
+    if (note.indexOf("packaging:dimension") === 0 || name.indexOf("packaging:dimension") === 0) {
+        return "dimension";
+    }
+    if (note.indexOf("packaging:production") === 0 || name.indexOf("packaging:production") === 0) {
+        return "production";
+    }
+    return null;
+}
+
 function spotName(item) {
     try {
         if (item.stroked && item.strokeColor && item.strokeColor.typename === "SpotColor") {
@@ -252,11 +264,8 @@ function configuredProposalLayer(item, config) {
     }
     for (var index = 0; index < config.proposal_layers.length; index += 1) {
         if (layerName === String(config.proposal_layers[index] || "")) {
-            // Factory knife layers may be filled spot-color cuts. Other
-            // selected layers stay stroke-only so converted text is not
-            // exported as structure. This is still only a proposal.
             if (isFactoryKnifeLayerName(layerName)) {
-                return true;
+                return item.stroked || item.filled;
             }
             return item.stroked && !item.filled;
         }
@@ -341,6 +350,9 @@ function proposalPreviewPath(item, artboardLeft, artboardTop) {
     }
 }
 
+var MAX_STRUCTURE_PATHS = 5000;
+var MAX_STRUCTURE_PATH_EDGES = 4096;
+var MAX_SEMANTIC_ANCESTORS = 256;
 var MAX_PROPOSAL_PREVIEW_PATHS = 5000;
 var MAX_PROPOSAL_PREVIEW_POINTS = 20000;
 var MAX_PROPOSAL_PREVIEW_PATHS_PER_LAYER = 512;
@@ -378,12 +390,11 @@ function recordProposalLayerCandidate(candidates, layerKeys, item, artboardLeft,
     if (!item.layer) {
         return false;
     }
-    var candidateLayerName = String(item.layer.name || "");
-    if (isPrintOrProcessPlateLayerName(candidateLayerName) ||
-        (!isFactoryKnifeLayerName(candidateLayerName) && (!item.stroked || item.filled))) {
+    var layerName = String(item.layer.name || "");
+    if (isPrintOrProcessPlateLayerName(layerName) ||
+        (item.filled ? !isFactoryKnifeLayerName(layerName) : !item.stroked)) {
         return false;
     }
-    var layerName = String(item.layer.name || "");
     var layerKey = proposalLayerKey(item.layer);
     if (layerName.length === 0 || layerKey === null) {
         return false;
@@ -573,6 +584,69 @@ function hasCurve(currentPoint, nextPoint) {
         !samePoint(nextPoint.leftDirection, nextPoint.anchor);
 }
 
+function hasFactoryStrokeGeometry(points, closed) {
+    var count = points.length;
+    var segments = closed ? count : count - 1;
+    for (var index = 0; index < segments; index += 1) {
+        var first = points[index];
+        var next = points[(index + 1) % count];
+        if (!samePoint(first.anchor, next.anchor) || hasCurve(first, next)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function factoryItemVisibility(item) {
+    // Inventory runs while top-level layers are temporarily hidden.
+    try {
+        for (var current = item, depth = 0; current && depth < MAX_SEMANTIC_ANCESTORS;
+             current = current.parent, depth += 1) {
+            if (current.typename === "Layer") {
+                return true;
+            }
+            if (current.hidden === true || current.opacity === 0) {
+                return false;
+            }
+        }
+    } catch (error) {
+        return null;
+    }
+    return null;
+}
+
+function usesRegistrationSpot(item, property) {
+    if (typeof ColorModel === "undefined") {
+        return false;
+    }
+    try {
+        var color = item[property];
+        return color && color.typename === "SpotColor" && color.spot &&
+            color.spot.colorType === ColorModel.REGISTRATION;
+    } catch (error) {
+        return false;
+    }
+}
+
+function factoryProductionMark(item) {
+    for (var current = item, depth = 0; current && depth < MAX_SEMANTIC_ANCESTORS;
+         current = current.parent, depth += 1) {
+        if (current.typename === "Layer" || current.typename === "Document") {
+            break;
+        }
+        if (explicitProductionRole(current.note, current.name) !== null) {
+            return current;
+        }
+    }
+    if (item.typename === "PathItem" &&
+        ((item.filled && usesRegistrationSpot(item, "fillColor")) ||
+         (item.stroked && usesRegistrationSpot(item, "strokeColor")))) {
+        var parent = item.parent;
+        return parent && parent.typename === "CompoundPathItem" ? parent : item;
+    }
+    return null;
+}
+
 function uniquePush(values, value) {
     for (var index = 0; index < values.length; index += 1) {
         if (values[index] === value) {
@@ -620,7 +694,8 @@ function exportSemanticPath(item, pathIndex, assignment, structure, errors, artb
             structure.source.geometry.curve_tolerance,
             12
         ) : [points[pointIndex].anchor, points[nextIndex].anchor];
-        if (flattened === null || flattened.length - 1 > 256 || localEdges.length + flattened.length - 1 > 4096) {
+        if (flattened === null || flattened.length - 1 > 256 ||
+            localEdges.length + flattened.length - 1 > MAX_STRUCTURE_PATH_EDGES) {
             uniquePush(errors, "structure_curve_complexity_exceeded");
             return 0;
         }
@@ -772,7 +847,7 @@ function unlockSemanticAncestors(item, lockStates, issues) {
     var chain = [];
     var current = item;
     var depth = 0;
-    while (current !== null && current !== undefined && depth < 256) {
+    while (current !== null && current !== undefined && depth < MAX_SEMANTIC_ANCESTORS) {
         var typeName = semanticNodeType(current);
         if (typeName === "Document") {
             break;
@@ -785,7 +860,7 @@ function unlockSemanticAncestors(item, lockStates, issues) {
         current = readSemanticParent(current, issues);
         depth += 1;
     }
-    if (depth >= 256) {
+    if (depth >= MAX_SEMANTIC_ANCESTORS) {
         issues.push("ancestor_depth_exceeded");
     }
     for (var index = chain.length - 1; index >= 0; index -= 1) {
@@ -898,7 +973,7 @@ function withHiddenSemanticItems(items, callback) {
 function isOnHiddenLayer(item) {
     try {
         var layer = item.layer;
-        for (var depth = 0; layer && layer.typename === "Layer" && depth < 256; depth += 1) {
+        for (var depth = 0; layer && layer.typename === "Layer" && depth < MAX_SEMANTIC_ANCESTORS; depth += 1) {
             if (layer.visible === false) {
                 return true;
             }
@@ -1078,11 +1153,9 @@ function unfoldedHelperRole(item) {
     if (assignment === "cut" || assignment === "crease" || assignment === "perforation" || assignment === "glue") {
         return assignment === "crease" ? "crease" : "cut";
     }
-    if (note.toLowerCase().indexOf("packaging:dimension") === 0 || name.toLowerCase().indexOf("packaging:dimension") === 0) {
-        return "dimension";
-    }
-    if (note.toLowerCase().indexOf("packaging:production") === 0 || name.toLowerCase().indexOf("packaging:production") === 0) {
-        return "production";
+    var productionRole = explicitProductionRole(note, name);
+    if (productionRole !== null) {
+        return productionRole;
     }
     try {
         layerName = item.layer ? String(item.layer.name || "") : "";
@@ -1596,7 +1669,37 @@ function buildMixedDielineProposal(input, structure, artboard) {
     return exportedItems;
 }
 
-function exportMixedDieline(documentRef, config, result, artboard, semanticItems, structurePath, printPath) {
+function saveStructureArtwork(documentRef, config, artwork, semanticItems, printPath, verifyHidden) {
+    withConfiguredPrintLayers(documentRef, artwork.layers, function () {
+        // Illustrator can refuse object edits on layers already excluded from the PDF.
+        var hiddenItems = semanticItemsOnVisibleLayers(semanticItems);
+        var checkHidden = verifyHidden || artwork.supplemented;
+        for (var key in artwork.factoryExclusions) {
+            var exclusions = artwork.factoryExclusions[key];
+            if (!isOnHiddenLayer(exclusions[0])) {
+                if (exclusions.length > MAX_STRUCTURE_PATHS) {
+                    throw new Error("Cannot hide semantic object path: factory production object limit exceeded");
+                }
+                hiddenItems = hiddenItems.concat(exclusions);
+                checkHidden = true;
+            }
+        }
+        withHiddenSemanticItems(hiddenItems, function () {
+            if (checkHidden) {
+                for (var index = 0; index < hiddenItems.length; index += 1) {
+                    if (hiddenItems[index].hidden !== true) {
+                        throw new Error("Cannot hide semantic object path:" + index + " hidden state did not change");
+                    }
+                }
+            }
+            writeJobProgress(config, "saving_artwork_pdf");
+            appendUtf8(config.debug_log, "v2 03 saving isolated artwork pdf");
+            savePdf(documentRef, printPath);
+        });
+    });
+}
+
+function exportMixedDieline(documentRef, config, result, artboard, artwork, semanticItems, structurePath, printPath) {
     if (typeof structurePath !== "string" || !structurePath || typeof printPath !== "string" || !printPath) {
         return false;
     }
@@ -1613,18 +1716,7 @@ function exportMixedDieline(documentRef, config, result, artboard, semanticItems
         if (items === null) {
             return false;
         }
-        withConfiguredPrintLayers(documentRef, config.print_layers, function () {
-            var hiddenItems = items.concat(semanticItemsOnVisibleLayers(semanticItems));
-            withHiddenSemanticItems(hiddenItems, function () {
-                for (var index = 0; index < hiddenItems.length; index += 1) {
-                    if (hiddenItems[index].hidden !== true) {
-                        throw new Error("Cannot hide mixed dieline path");
-                    }
-                }
-                writeJobProgress(config, "saving_artwork_pdf");
-                savePdf(documentRef, printPath);
-            });
-        });
+        saveStructureArtwork(documentRef, config, artwork, items.concat(semanticItems), printPath, true);
         writeJobProgress(config, "writing_result");
         writeUtf8(structurePath, jsonStringify(structure));
         return true;
@@ -1810,16 +1902,45 @@ try {
     var proposalPreviewBudget = {paths: 0, points: 0};
     var platePreviewBudget = {paths: 0, points: 0};
     var remainderItems = [];
+    var factoryPathsByLayer = {};
+    var factoryExclusionsByLayer = {};
     var hasExplicitProposalLayers = Boolean(config.proposal_layers && config.proposal_layers.length);
     if (!config.proposal_layers || config.proposal_layers.length < 1) {
-        var earlyKnife = uniqueFactoryKnifeLayerName(result.layers);
-        if (earlyKnife !== null) {
-            config.proposal_layers = [earlyKnife];
+        var defaultKnife = uniqueFactoryKnifeLayerName(result.layers);
+        if (defaultKnife !== null) {
+            config.proposal_layers = [defaultKnife];
         }
     }
     var inventoryPathIndex = 0;
     var remainderLayerName = "";
     var remainderLayerCount = 0;
+    function retainStructureRecord(records, record) {
+        if (records.length <= MAX_STRUCTURE_PATHS) {
+            records.push(record);
+        }
+    }
+    function retainFactoryExclusion(key, item) {
+        if (factoryItemVisibility(item) === false) {
+            return;
+        }
+        var exclusions = factoryExclusionsByLayer[key] || [];
+        factoryExclusionsByLayer[key] = exclusions;
+        if (exclusions.length <= MAX_STRUCTURE_PATHS && findSemanticAncestor(exclusions, item) < 0) {
+            exclusions.push(item);
+        }
+    }
+    function recordInventoryProposal(item) {
+        if (recordProposalLayerCandidate(
+            result.proposal_layer_candidates,
+            proposalLayerKeys,
+            item,
+            artboard[0],
+            artboard[1],
+            proposalPreviewBudget
+        )) {
+            result.proposal_layer_candidates_truncated = true;
+        }
+    }
     function visitInventoryItem(item) {
         var pathIndex = inventoryPathIndex;
         inventoryPathIndex += 1;
@@ -1832,47 +1953,83 @@ try {
         }
         var assignment = assignmentOf(item, config);
         if (assignment !== null) {
-            explicitRecords.push({item: item, pathIndex: pathIndex, assignment: assignment});
+            retainStructureRecord(explicitRecords, {item: item, pathIndex: pathIndex, assignment: assignment});
             return;
+        }
+        var isFactoryLayer = isFactoryKnifeLayerName(layerName);
+        if (isFactoryLayer) {
+            var productionMark = factoryProductionMark(item);
+            if (productionMark !== null) {
+                retainFactoryExclusion(proposalLayerKey(item.layer) || layerName, productionMark);
+                return;
+            }
         }
         var type = inventoryItemType(item);
         if (type && type !== "PathItem") {
             return;
         }
-        if (configuredProposalLayer(item, config)) {
-            proposalRecords.push({item: item, pathIndex: pathIndex, assignment: "crease"});
-            if (recordProposalLayerCandidate(
-                result.proposal_layer_candidates,
-                proposalLayerKeys,
-                item,
-                artboard[0],
-                artboard[1],
-                proposalPreviewBudget
-            )) {
-                result.proposal_layer_candidates_truncated = true;
+        var factoryPaths = null;
+        if (isFactoryLayer) {
+            if (item.guides || (!item.stroked && !item.filled)) {
+                return;
             }
-            if (
-                result.proposal_layer_candidates_truncated ||
-                proposalPreviewBudget.paths >= MAX_PROPOSAL_PREVIEW_PATHS
-            ) {
-                return false;
+            var factoryKey = proposalLayerKey(item.layer) || layerName;
+            factoryPaths = factoryPathsByLayer[factoryKey];
+            if (!factoryPaths) {
+                factoryPaths = {
+                    fills: [],
+                    selected: configuredProposalLayer(item, config),
+                    hasStroke: false,
+                    hasArtwork: false,
+                    artworkVisibilityUnverified: false
+                };
+                factoryPathsByLayer[factoryKey] = factoryPaths;
+            }
+            if (item.filled) {
+                // Legacy fill-only knife boards still need a proposal. Defer
+                // fills until we know this layer does not have outlined cuts.
+                if (!factoryPaths.hasArtwork) {
+                    var visibility = factoryItemVisibility(item);
+                    factoryPaths.hasArtwork = visibility === true;
+                    if (visibility === null) {
+                        factoryPaths.artworkVisibilityUnverified = true;
+                    }
+                }
+                var fillLimit = factoryPaths.selected ? MAX_STRUCTURE_PATHS : MAX_PROPOSAL_PREVIEW_PATHS_PER_LAYER;
+                if (!factoryPaths.hasStroke && factoryPaths.fills.length <= fillLimit) {
+                    factoryPaths.fills.push({item: item, pathIndex: pathIndex, assignment: "crease"});
+                }
+                return;
+            }
+            if (factoryPaths.selected && proposalRecords.length > MAX_STRUCTURE_PATHS) {
+                return;
+            }
+            var strokePoints = item.pathPoints;
+            // Illustrator stray points have no segment to paint or export.
+            if (!strokePoints || strokePoints.length < 2) {
+                return;
+            }
+            if (!hasFactoryStrokeGeometry(strokePoints, item.closed)) {
+                if (factoryPaths.selected) {
+                    retainFactoryExclusion(factoryKey, item);
+                }
+                return;
+            }
+            factoryPaths.hasStroke = true;
+            factoryPaths.fills.length = 0;
+        }
+        if (factoryPaths ? factoryPaths.selected : configuredProposalLayer(item, config)) {
+            if (proposalRecords.length <= MAX_STRUCTURE_PATHS) {
+                recordInventoryProposal(item);
+                retainStructureRecord(proposalRecords, {item: item, pathIndex: pathIndex, assignment: "crease", factoryPaths: factoryPaths});
             }
             return;
-        }
-        if (recordProposalLayerCandidate(
-            result.proposal_layer_candidates,
-            proposalLayerKeys,
-            item,
-            artboard[0],
-            artboard[1],
-            proposalPreviewBudget
-        )) {
-            result.proposal_layer_candidates_truncated = true;
         }
         if (layerName !== remainderLayerName) {
             remainderLayerName = layerName;
             remainderLayerCount = 0;
         }
+        recordInventoryProposal(item);
         remainderLayerCount += 1;
         remainderItems.push({item: item, pathIndex: pathIndex});
         if (remainderLayerCount >= MAX_PROPOSAL_PREVIEW_PATHS_PER_LAYER) {
@@ -1886,28 +2043,17 @@ try {
             visitInventoryItem(documentRef.pathItems[pathIndex]);
         }
     }
-    if (
-        explicitRecords.length === 0 &&
-        proposalRecords.length === 0 &&
-        (!config.proposal_layers || config.proposal_layers.length < 1)
-    ) {
-        var defaultKnife = uniqueFactoryKnifeLayerName(result.layers);
-        if (defaultKnife !== null) {
-            config.proposal_layers = [defaultKnife];
-            var keptRemainder = [];
-            var remIndex;
-            for (remIndex = 0; remIndex < remainderItems.length; remIndex += 1) {
-                if (configuredProposalLayer(remainderItems[remIndex].item, config)) {
-                    proposalRecords.push({
-                        item: remainderItems[remIndex].item,
-                        pathIndex: remainderItems[remIndex].pathIndex,
-                        assignment: "crease"
-                    });
-                } else {
-                    keptRemainder.push(remainderItems[remIndex]);
+    if (explicitRecords.length === 0) {
+        for (var fillLayerKey in factoryPathsByLayer) {
+            var factoryLayerPaths = factoryPathsByLayer[fillLayerKey];
+            var records = factoryLayerPaths.fills;
+            for (var fillIndex = 0; fillIndex < records.length; fillIndex += 1) {
+                var fill = records[fillIndex];
+                recordInventoryProposal(fill.item);
+                if (factoryLayerPaths.selected) {
+                    retainStructureRecord(proposalRecords, fill);
                 }
             }
-            remainderItems = keptRemainder;
         }
     }
     for (var plateIndex = 0; plateIndex < remainderItems.length; plateIndex += 1) {
@@ -1938,10 +2084,10 @@ try {
     var proposalMode = explicitRecords.length === 0 && proposalRecords.length > 0;
     if (proposalMode) {
         structure.source.adapter = "illustrator-stroke-proposal/1";
-        structure.source.adapter_version = "1.1.0";
+        structure.source.adapter_version = "1.2.0";
         uniquePush(structure.validation.errors, "structure_proposal_requires_confirmation");
     }
-    if (chosenRecords.length > 5000) {
+    if (chosenRecords.length > MAX_STRUCTURE_PATHS) {
         uniquePush(structure.validation.errors, "structure_limit_exceeded");
     }
     for (var recordIndex = 0; recordIndex < chosenRecords.length && !hasFatalStructureError(structure.validation.errors); recordIndex += 1) {
@@ -1951,7 +2097,7 @@ try {
         if (record.assignment === "ignore") {
             continue;
         }
-        result.semantic_edge_count += exportSemanticPath(
+        var edgeCount = exportSemanticPath(
             record.item,
             record.pathIndex,
             record.assignment,
@@ -1960,6 +2106,10 @@ try {
             artboard[0],
             artboard[1]
         );
+        result.semantic_edge_count += edgeCount;
+        if (edgeCount > 0 && record.factoryPaths) {
+            record.factoryPaths.hasExportedStroke = true;
+        }
     }
     result.proposal_mode = proposalMode;
     result.proposal_path_count = proposalRecords.length;
@@ -1969,11 +2119,39 @@ try {
     uniquePush(structure.validation.errors, "structure_face_mapping_incomplete");
 
     restoreUnattendedArtwork(documentRef, hostState);
+    var artwork = {layers: config.print_layers, factoryExclusions: factoryExclusionsByLayer, supplemented: false};
+    var printLayers = config.print_layers;
+    if (proposalMode && !hasFatalStructureError(structure.validation.errors) &&
+        printLayers instanceof Array && printLayers.length === 1 && printLayers[0] === "印刷" &&
+        containsExactLayerName(result.layers, "印刷")) {
+        var printKnife = uniqueFactoryKnifeLayerName(result.layers);
+        if (isFactoryKnifeLayerName(printKnife)) {
+            for (var printIndex = 0; printIndex < documentRef.layers.length; printIndex += 1) {
+                var knifeLayer = documentRef.layers[printIndex];
+                if (knifeLayer.name !== printKnife || !knifeLayer.visible ||
+                    (knifeLayer.layers && knifeLayer.layers.length > 0)) {
+                    continue;
+                }
+                var layerPaths = factoryPathsByLayer[proposalLayerKey(knifeLayer) || printKnife];
+                if (layerPaths && layerPaths.hasExportedStroke && !layerPaths.hasArtwork &&
+                    layerPaths.artworkVisibilityUnverified) {
+                    throw new Error("Cannot hide semantic object path: factory artwork visibility not verified");
+                }
+                if (layerPaths && layerPaths.hasExportedStroke && layerPaths.hasArtwork) {
+                    // Reveal the original layer in place to preserve z-order.
+                    // The same structural strokes are removed from the PDF below.
+                    artwork.layers = printLayers.concat(printKnife);
+                    artwork.supplemented = true;
+                    break;
+                }
+            }
+        }
+    }
     if (config.mixed_dieline_only === true) {
         result.mixed_dieline_found = !hasExplicitProposalLayers && explicitRecords.length === 0 &&
             !hasFatalStructureError(structure.validation.errors) && !result.proposal_layer_candidates_truncated &&
             proposalPreviewBudget.paths < MAX_PROPOSAL_PREVIEW_PATHS &&
-            exportMixedDieline(documentRef, config, result, artboard, semanticItems, config.structure_json, config.print_pdf);
+            exportMixedDieline(documentRef, config, result, artboard, artwork, semanticItems, config.structure_json, config.print_pdf);
         result.success = true;
         commitResult();
         throw {unfoldedDone: true};
@@ -1981,19 +2159,12 @@ try {
     writeJobProgress(config, "saving_full_pdf");
     appendUtf8(debugPath, "v2 02 saving full pdf");
     savePdf(documentRef, config.full_pdf);
-    withConfiguredPrintLayers(documentRef, config.print_layers, function () {
-        // Illustrator can refuse object edits on layers already excluded from the PDF.
-        withHiddenSemanticItems(semanticItemsOnVisibleLayers(semanticItems), function () {
-            writeJobProgress(config, "saving_artwork_pdf");
-            appendUtf8(debugPath, "v2 03 saving isolated artwork pdf");
-            savePdf(documentRef, config.print_pdf);
-        });
-    });
+    saveStructureArtwork(documentRef, config, artwork, semanticItems, config.print_pdf, false);
     writeJobProgress(config, "writing_result");
     writeUtf8(config.structure_json, jsonStringify(structure));
     result.semantic_errors = structure.validation.errors;
     if (config.source_rescan !== true && !hasExplicitProposalLayers && explicitRecords.length === 0 && result.semantic_edge_count === 0 &&
-        exportMixedDieline(documentRef, config, result, artboard, semanticItems, config.mixed_structure_json, config.mixed_print_pdf)) {
+        exportMixedDieline(documentRef, config, result, artboard, artwork, semanticItems, config.mixed_structure_json, config.mixed_print_pdf)) {
         result.mixed_structure_json = config.mixed_structure_json;
         result.mixed_print_pdf = config.mixed_print_pdf;
     }

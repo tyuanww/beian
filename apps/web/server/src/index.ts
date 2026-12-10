@@ -194,7 +194,7 @@ type NodeBindings = HttpBindings | Http2Bindings;
 type Env = { Bindings: NodeBindings; Variables: { session: Session; uploadTrace?: UploadTrace } };
 
 const app = new Hono<Env>();
-const VERSION = "0.31.1.48";
+const VERSION = "0.31.1.49";
 
 const STRUCTURE_INPUT_BODY_BYTES = 16 * 1024;
 
@@ -1140,7 +1140,9 @@ app.post(
     }
     const job = getJob(id);
     if (!job) throw new HTTPException(404, { message: "没有这单打样" });
-    if (job.structure_status !== "review_required" || job.job_status !== "waiting_input") {
+    const sourceOverflow = input.mode === "source" && job.structure_status === "unsupported"
+      && job.structure_code === "structure_limit_exceeded";
+    if ((job.structure_status !== "review_required" && !sourceOverflow) || job.job_status !== "waiting_input") {
       if (matchesStructureInputRequest(job, input)) return c.json(decorateQueueAhead([publishMockup(job, s)])[0]);
       throw new ApiProblem(
         409,
