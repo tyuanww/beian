@@ -757,7 +757,8 @@ async function installSyntheticApi(page: Page, state: SyntheticApi) {
 
         const { mode, candidateIds, retryStartedAt } = input;
         const current = mockup.structure_input;
-        if (mockup.structure_status !== "review_required" || mockup.job_status !== "waiting_input") {
+        const recoverableUnsupported = mode === "source" && mockup.structure_status === "unsupported" && current?.source_scan;
+        if ((!recoverableUnsupported && mockup.structure_status !== "review_required") || mockup.job_status !== "waiting_input") {
           const prior = structureInputRequests.get(mockup.id);
           if (prior?.mode === mode && sameCandidateIds(prior.candidateIds, candidateIds)) {
             const legacy = mode === "layers" && retryStartedAt === undefined;

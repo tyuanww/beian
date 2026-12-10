@@ -129,7 +129,7 @@ export function StructureConfirmPanel({ job, canConfirmStructure, canAdmin = fal
   const layerPickerOpen = Boolean(
     canAdmin
     && !job.flat_pouch_faces
-    && job.structure_status === "review_required"
+    && (job.structure_status === "review_required" || (job.structure_status === "unsupported" && sourceScan))
     && (candidateCount || inputLayers?.plates.length || sourceScan)
     && !proposals.length,
   );

@@ -265,6 +265,8 @@ const MAX_STRUCTURE_INPUT_PREVIEW_PATHS_PER_LAYER = 512;
 const MAX_STRUCTURE_INPUT_PREVIEW_POINTS_PER_PATH = 256;
 const MAX_STRUCTURE_INPUT_PREVIEW_RAW_LAYERS = MAX_STRUCTURE_INPUT_CANDIDATES * 2;
 const MAX_STRUCTURE_ARTIFACT_BYTES = 25 * 1024 * 1024;
+const LEGACY_KNIFE_PATH_LIMIT = 5_000;
+const LEGACY_KNIFE_VERTEX_LIMIT = 20_000;
 // A tessellated outline can use the resolver's full 20,000-edge linework budget.
 const MAX_FLAT_POUCH_POINTS = 20_001;
 const STRUCTURE_PAGE_TOLERANCE_MM = 0.25;
@@ -739,6 +741,7 @@ export function stampAutoConfirmed(job: MockupJob, anchor: StructureAnchorDecisi
 
 type StructureResolution = {
   status?: unknown;
+  code?: unknown;
   flat_pouch?: unknown;
   topology?: { face_proposal?: unknown[]; net_proposals?: unknown[] };
   structure?: {
@@ -757,18 +760,18 @@ function readStructureResolution(job: MockupJob, path = job.structure_resolution
 function readStructureArtifact(job: MockupJob, path: string | undefined): Record<string, unknown> | undefined {
   const contained = mockupContainedRegularPath(job.id, path);
   if (!contained) return undefined;
+  const contents = readBoundedFile(contained, MAX_STRUCTURE_ARTIFACT_BYTES);
+  if (!contents) return undefined;
   try {
-    const stat = statSync(contained);
-    if (!stat.isFile() || stat.size > MAX_STRUCTURE_ARTIFACT_BYTES) return undefined;
-    const contents = readFileSync(contained);
-    if (contents.byteLength > MAX_STRUCTURE_ARTIFACT_BYTES) return undefined;
     const value: unknown = JSON.parse(contents.toString("utf8"));
-    return value && typeof value === "object" && !Array.isArray(value)
-      ? value as Record<string, unknown>
-      : undefined;
+    return isRecord(value) ? value : undefined;
   } catch {
     return undefined;
   }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 function legacyUnfoldedGeometryRetry(job: MockupJob): boolean {
@@ -1131,13 +1134,13 @@ function publicStructureInput(job: MockupJob, resolution: StructureResolution | 
   preview_plates?: StructureInputPreviewPlate[];
   preview?: StructureInputPreview;
 } | undefined {
-  if (job.structure_status !== "review_required") return undefined;
   const sourceScan = structureSourceScan(job, resolution)?.state;
-  const candidates = loadStructureInputCandidates(job, resolution, true);
+  const allowLayerSelection = job.structure_status === "review_required";
+  const candidates = allowLayerSelection ? loadStructureInputCandidates(job, resolution, true) : undefined;
   if (!candidates && !sourceScan) return undefined;
   const layers = candidates?.proposal_layers ?? [];
   const selected = new Set(Array.isArray(job.structure_input_selection_ids) ? job.structure_input_selection_ids : []);
-  const preview = job.structure_input_preview_path || job.structure_artwork_preview_path;
+  const preview = allowLayerSelection && (job.structure_input_preview_path || job.structure_artwork_preview_path);
   return {
     schema: STRUCTURE_INPUT_CANDIDATES_SCHEMA,
     proposal_layers: layers,
@@ -1220,27 +1223,50 @@ function canRescanLegacyKnifeExport(
   resolution: StructureResolution | undefined,
   sourceHash: string,
 ): boolean {
-  if (job.structure_code !== "structure_limit_exceeded" || job.structure_input_selection_ids !== undefined || resolution?.structure) {
+  if (job.structure_code !== "structure_limit_exceeded" || job.structure_input_selection_ids !== undefined
+    || resolution?.code !== job.structure_code || resolution.status !== job.structure_status) {
     return false;
   }
-  const candidates = normalizeStructureInputCandidates(resolution?.input_candidates, sourceHash);
-  const knifeLayers = candidates?.proposal_layers.filter(({ name }) => name === "刀版" || name === "刀线");
-  if (knifeLayers?.length !== 1) return false;
-  // The legacy decoder rejected the graph before writing a canonical structure.
-  const sidecar = readStructureArtifact(job, job.structure_sidecar_path);
-  if (sidecar?.schema !== "packaging-structure/1") return false;
-  const { source, validation } = sidecar;
-  return !!source && typeof source === "object"
-    && "adapter" in source && source.adapter === "illustrator-stroke-proposal/1"
-    && "adapter_version" in source && source.adapter_version === "1.1.0"
-    && "sha256" in source && source.sha256 === sourceHash
-    && !!validation && typeof validation === "object"
-    && "errors" in validation && Array.isArray(validation.errors)
-    && validation.errors.includes("structure_limit_exceeded");
+  const sidecarPath = job.structure_sidecar_path;
+  if (!sidecarPath || !job.source_path || basename(sidecarPath) !== "structure.json"
+    || basename(dirname(sidecarPath)) !== "illustrator_semantic"
+    || !mockupContainedRegularPath(job.id, sidecarPath)) return false;
+  const directory = dirname(sidecarPath);
+  const input = readStructureArtifact(job, join(directory, "illustrator_input.json"));
+  const result = readStructureArtifact(job, join(directory, "illustrator_result.json"));
+  if (!input || !result || input.source_sha256 !== sourceHash
+    || typeof input.source_ai !== "string" || resolve(input.source_ai) !== resolve(job.source_path)
+    || typeof input.structure_json !== "string" || resolve(input.structure_json) !== resolve(sidecarPath)
+    || typeof input.attempt_id !== "string" || !/^[0-9a-f]{32}$/.test(input.attempt_id)
+    || !Array.isArray(input.proposal_layers) || input.proposal_layers.length !== 0
+    || !isRecord(input.semantic_assignments) || Object.keys(input.semantic_assignments).length
+    || result.attempt_id !== input.attempt_id || result.source_ai !== input.source_ai || result.structure_json !== input.structure_json
+    || result.success !== true || result.proposal_mode !== true || !Array.isArray(result.layers)
+    || !Array.isArray(result.semantic_errors) || !result.semantic_errors.includes(job.structure_code)) return false;
+  // The exporter chose from the full top-level inventory. The candidate menu can omit names.
+  const knifeLayers = result.layers.filter(name => name === "刀版" || name === "刀线");
+  if (knifeLayers.length !== 1) return false;
+
+  const graph: unknown = resolution.structure ?? readStructureArtifact(job, sidecarPath);
+  if (!isRecord(graph) || graph.schema !== "packaging-structure/1" || !isRecord(graph.source)
+    || graph.source.adapter !== "illustrator-stroke-proposal/1" || graph.source.adapter_version !== "1.1.0"
+    || graph.source.sha256 !== sourceHash || !isRecord(graph.validation)
+    || !Array.isArray(graph.validation.errors) || !graph.validation.errors.includes(job.structure_code)
+    || !Array.isArray(graph.vertices)) return false;
+  if (job.structure_status === "unsupported") {
+    return graph.vertices.length === 0 && Array.isArray(graph.edges) && graph.edges.length === 0
+      && typeof result.proposal_path_count === "number" && Number.isSafeInteger(result.proposal_path_count)
+      && result.proposal_path_count > LEGACY_KNIFE_PATH_LIMIT;
+  }
+  return !resolution.structure && graph.vertices.length > LEGACY_KNIFE_VERTEX_LIMIT;
 }
 
 function structureSourceScan(job: MockupJob, resolution: StructureResolution | undefined): StructureSourceScan | undefined {
-  if (!waitingForStructureInput(job) || resolution?.topology?.net_proposals?.length || resolution?.status === "ready" || resolution?.flat_pouch) {
+  const waitingForLayers = waitingForStructureInput(job);
+  const unsupportedOverflow = !job.flat_pouch_faces && job.job_status === "waiting_input"
+    && job.structure_status === "unsupported" && job.structure_code === "structure_limit_exceeded";
+  if ((!waitingForLayers && !unsupportedOverflow) || resolution?.topology?.net_proposals?.length
+    || resolution?.status === "ready" || resolution?.flat_pouch) {
     return undefined;
   }
   const selected = job.structure_input_selection_ids;
@@ -1252,7 +1278,7 @@ function structureSourceScan(job: MockupJob, resolution: StructureResolution | u
     return { state: "attempted" };
   }
   if (!sourceHash) return undefined;
-  const recoverableSelection = resolution?.structure?.source?.sha256 === sourceHash
+  const recoverableSelection = waitingForLayers && resolution?.structure?.source?.sha256 === sourceHash
     && !!job.structure_code && structureSourceRecoveryCodes.has(job.structure_code)
     && isStructureInputCandidateIds(selected);
   if (!recoverableSelection && !canRescanLegacyKnifeExport(job, resolution, sourceHash)) return undefined;
@@ -1957,14 +1983,19 @@ export function mockupRenderPlanBytes(job: MockupJob): { path: string; bytes: Bu
   const jobDir = join(mockupRoot(false), job.id);
   const resolved = findResolvedJobPath(jobDir, job.id);
   if (!resolved || !isMockupJobFile(job.id, resolved)) return null;
+  const bytes = readBoundedFile(resolved, 8 * 1024 * 1024);
+  return bytes ? { path: resolved, bytes } : null;
+}
+
+function readBoundedFile(path: string, maxBytes: number): Buffer | undefined {
   let fd: number | undefined;
   try {
-    const stat = statSync(resolved);
-    if (!stat.isFile() || stat.size <= 0 || stat.size > 8 * 1024 * 1024) return null;
-    fd = openSync(resolved, "r");
+    const stat = statSync(path);
+    if (!stat.isFile() || stat.size <= 0 || stat.size > maxBytes) return undefined;
+    fd = openSync(path, "r");
     const before = fstatSync(fd);
-    if (!before.isFile() || before.size <= 0 || before.size > 8 * 1024 * 1024) return null;
-    // Bound the allocation/read before handing bytes to async validation, including concurrent growth.
+    if (!before.isFile() || before.size <= 0 || before.size > maxBytes) return undefined;
+    // Bound the read even if the file grows after its size was checked.
     const bytes = Buffer.alloc(before.size + 1);
     let count = 0;
     while (count < bytes.length) {
@@ -1973,10 +2004,10 @@ export function mockupRenderPlanBytes(job: MockupJob): { path: string; bytes: Bu
       count += n;
     }
     const after = fstatSync(fd);
-    if (count !== before.size || after.size !== before.size || after.mtimeMs !== before.mtimeMs) return null;
-    return { path: resolved, bytes: bytes.subarray(0, count) };
+    if (count !== before.size || after.size !== before.size || after.mtimeMs !== before.mtimeMs) return undefined;
+    return bytes.subarray(0, count);
   } catch {
-    return null;
+    return undefined;
   } finally {
     if (fd !== undefined) closeSync(fd);
   }

@@ -313,7 +313,7 @@ def test_mac_worker_reports_runtime_jsx_binding_failure_without_traceback(
 def test_structure_export_hides_structure_objects_and_isolates_declared_print_layers():
     source = EXPORTER.read_text(encoding="utf-8")
     assert "item.hidden = true" in source
-    assert "withConfiguredPrintLayers(documentRef, config.print_layers" in source
+    assert "withConfiguredPrintLayers(documentRef, artwork.layers" in source
     assert 'adapter: "illustrator-semantic/1"' in source
     assert 'structure_face_mapping_incomplete' in source
 
@@ -900,7 +900,8 @@ def test_structure_export_flattens_curves_with_a_bounded_audited_adapter():
     assert '"structure_curve_complexity_exceeded"' in source
     assert "flattened === null" in source
     assert "flattened.length - 1 > 256" in source
-    assert "localEdges.length + flattened.length - 1 > 4096" in source
+    assert "var MAX_STRUCTURE_PATH_EDGES = 4096;" in source
+    assert "localEdges.length + flattened.length - 1 > MAX_STRUCTURE_PATH_EDGES" in source
     assert "structure.edges.length + localEdges.length > 20000" in source
     assert "var MAX_STRUCTURE_PATHS = 5000;" in source
     assert "chosenRecords.length > MAX_STRUCTURE_PATHS" in source
@@ -1024,7 +1025,7 @@ def test_legacy_proposal_layers_only_offer_stroke_only_paths_for_human_confirmat
 def _structure_preview_helpers() -> str:
     source = EXPORTER.read_text(encoding="utf-8")
     preview_start = source.index("function isFactoryKnifeLayerName")
-    preview_end = source.index("function samePoint", preview_start)
+    preview_end = source.index("function uniquePush", preview_start)
     point_start = source.index("function structurePoint")
     point_end = source.index("function exportSemanticPath", point_start)
     return source[point_start:point_end] + source[preview_start:preview_end]
@@ -1209,7 +1210,7 @@ process.stdout.write(JSON.stringify(candidates));
         {"name": "结构-B", "stroke_only_path_count": 1},
     ]
     assert "proposal_layer_candidates: []" in source
-    assert "proposalRecords.push" in source
+    assert "retainStructureRecord(proposalRecords" in source
     assert "function recordPreviewPlateCandidate" in source
 
 
@@ -1515,6 +1516,7 @@ process.stdout.write(JSON.stringify(filledKnife));
 
 def _run_factory_knife_export(
     fill_count, with_stroke, explicit="", *, print_layer="刀版", knife_visible=True, reject_hide=False, nested=False,
+    stroke_count=1, stroke_points=None, artwork_group=None, production_items=False,
 ):
     source = EXPORTER.read_text(encoding="utf-8")
     program = (
@@ -1522,6 +1524,8 @@ def _run_factory_knife_export(
         f"var withStroke = {json.dumps(with_stroke)};"
         f"var printLayer = {json.dumps(print_layer)}; var knifeVisible = {json.dumps(knife_visible)};"
         f"var rejectHide = {json.dumps(reject_hide)}; var nested = {json.dumps(nested)};"
+        f"var strokeCount = {stroke_count}; var strokePoints = {json.dumps(stroke_points)};"
+        f"var artworkGroup = {json.dumps(artwork_group)}; var productionItems = {json.dumps(production_items)};"
     ) + r"""
 var config = {
     source_sha256: "a".repeat(64),
@@ -1544,12 +1548,15 @@ var documentFixture = {
         if (file.path === config.print_pdf) {
             printItems = [];
             this.layers.forEach(function (layer) {
-                if (layer.visible) layer.pageItems.forEach(function (item) {
-                    if (!item.hidden && !item.guides && !item.clipping) {
-                        printItems.push(item.fixtureRole || item.typename);
-                    }
-                });
+                if (layer.visible) walk(layer.pageItems);
             });
+            function walk(items) {
+                items.forEach(function (item) {
+                    if (item.hidden || item.opacity === 0 || item.guides || item.clipping) return;
+                    if (item.pageItems) walk(item.pageItems);
+                    else printItems.push(item.fixtureRole || item.typename);
+                });
+            }
         }
     }
 };
@@ -1564,9 +1571,9 @@ knife.pageItems = [{
     typename: "PathItem", layer: knife, parent: knife, filled: true, clipping: true,
     fixtureRole: "clipping mask"
 }];
-function filledPath(note) {
+function filledPath(note, parent) {
     var item = {
-        typename: "PathItem", layer: knife, parent: knife, hidden: false, filled: true, closed: true,
+        typename: "PathItem", layer: knife, parent: parent || knife, hidden: false, filled: true, closed: true,
         note: note
     };
     Object.defineProperty(item, "pathPoints", {
@@ -1579,14 +1586,22 @@ function filledPath(note) {
     });
     return item;
 }
-for (var fill = 0; fill < fillCount; fill += 1) {
-    knife.pageItems.push(filledPath(""));
+var fillParent = knife;
+if (artworkGroup) {
+    fillParent = {
+        typename: "GroupItem", layer: knife, parent: knife, pageItems: [],
+        hidden: artworkGroup === "hidden", opacity: artworkGroup === "transparent" ? 0 : 100
+    };
+    knife.pageItems.push(fillParent);
 }
-if (withStroke) {
+for (var fill = 0; fill < fillCount; fill += 1) {
+    fillParent.pageItems.push(filledPath("", fillParent));
+}
+for (var index = 0; withStroke && index < strokeCount; index += 1) {
     var stroke = {
         typename: "PathItem", layer: knife, parent: knife, hidden: false, stroked: true,
         note: explicit === "geometry" ? "packaging:crease" : "",
-        pathPoints: [[0, 80], [40, 80]].map(function (anchor) {
+        pathPoints: (strokePoints || [[0, 80], [40, 80]]).map(function (anchor) {
             return {anchor: anchor, leftDirection: anchor, rightDirection: anchor};
         })
     };
@@ -1598,8 +1613,25 @@ if (withStroke) {
     }
     knife.pageItems.push(stroke);
 }
-if (explicit === "geometry") {
+if (explicit === "geometry" || explicit === "late-cut") {
     knife.pageItems.push(filledPath("packaging:cut"));
+}
+var ColorModel = {REGISTRATION: 1, SPOT: 2};
+if (productionItems) {
+    var registration = filledPath("");
+    registration.fixtureRole = "registration mark";
+    registration.fillColor = {typename: "SpotColor", spot: {colorType: ColorModel.REGISTRATION}};
+    knife.pageItems.push(registration);
+    var production = filledPath("packaging:production");
+    production.fixtureRole = "production mark";
+    knife.pageItems.push(production);
+    var productionGroup = {
+        typename: "GroupItem", layer: knife, parent: knife, note: "packaging:production", pageItems: []
+    };
+    var groupMark = filledPath("", productionGroup);
+    groupMark.fixtureRole = "group registration mark";
+    productionGroup.pageItems.push(groupMark, filledPath("", productionGroup));
+    knife.pageItems.push(productionGroup);
 }
 function artworkLayer(name, role) {
     var layer = {typename: "Layer", name: name, parent: documentFixture, visible: true};
@@ -1704,6 +1736,54 @@ def test_default_print_does_not_reveal_unselected_nested_knife_artwork():
     payload = _run_factory_knife_export(1, True, print_layer="印刷", nested=True)
     assert payload["result"]["success"], payload["result"].get("error")
     assert payload["printItems"] == ["print"]
+
+
+@pytest.mark.parametrize("points", [[[0, 80]], [[0, 80], [0, 80]]], ids=["single-anchor", "identical-anchors"])
+def test_stray_stroke_does_not_disable_filled_knife(points):
+    payload = _run_factory_knife_export(1, True, stroke_points=points)
+    result = payload["result"]
+    assert result["success"], result.get("error")
+    assert result["semantic_edge_count"] == 3
+    assert result["proposal_path_count"] == 1
+    assert result["proposal_layer_candidates"][0]["stroke_only_path_count"] == 1
+    assert payload["printItems"] == ["TextFrame"]
+
+
+def test_explicit_knife_after_bounded_proposals_is_still_used():
+    payload = _run_factory_knife_export(0, True, explicit="late-cut", stroke_count=5001, print_layer="印刷")
+    result = payload["result"]
+    assert result["success"], result.get("error")
+    assert not result["proposal_mode"]
+    assert result["semantic_edge_count"] == 3
+    assert result["proposal_layer_candidates"] == []
+
+
+def test_oversized_stroke_does_not_fall_back_to_fill():
+    points = [[index % 2, 80] for index in range(4098)]
+    payload = _run_factory_knife_export(1, True, stroke_points=points)
+    result = payload["result"]
+    assert result["success"], result.get("error")
+    assert result["semantic_edge_count"] == 0
+    assert "structure_curve_complexity_exceeded" in result["semantic_errors"]
+    assert payload["fillPointReads"] == 0
+
+
+@pytest.mark.parametrize("artwork_group", ["hidden", "transparent", "visible"])
+def test_mixed_knife_artwork_requires_visible_ancestor_groups(artwork_group):
+    payload = _run_factory_knife_export(1, True, print_layer="印刷", artwork_group=artwork_group)
+    assert payload["result"]["success"], payload["result"].get("error")
+    expected = ["TextFrame", "PathItem", "print"] if artwork_group == "visible" else ["print"]
+    assert payload["printItems"] == expected
+
+
+@pytest.mark.parametrize(("fills", "with_stroke"), [(1, False), (1, True), (0, True)])
+def test_mixed_knife_excludes_known_registration_and_production_marks(fills, with_stroke):
+    payload = _run_factory_knife_export(fills, with_stroke, print_layer="印刷", production_items=True)
+    result = payload["result"]
+    assert result["success"], result.get("error")
+    assert result["proposal_path_count"] == 1
+    assert result["semantic_edge_count"] == (1 if with_stroke else 3)
+    assert payload["printItems"] == (["TextFrame", "PathItem", "print"] if fills and with_stroke else ["print"])
 
 
 def test_inventory_walks_layer_path_items_and_skips_annotation_layers():
@@ -2298,6 +2378,9 @@ function run(variant) {
     const print = layer("印刷");
     const dirtyKnife = (variant.startsWith("rescan-") && variant !== "rescan-primary-empty") || variant === "ordinary-dirty";
     path(knife, "unused-knife", dirtyKnife ? [[0, 0], [2, 0]] : [[0, 0]]);
+    if (variant === "rescan-dirty-art") {
+        path(knife, "back-art", [[20, 0], [20, 3], [23, 3]], {filled: true, closed: true, stroked: false});
+    }
     if (variant === "rescan-nested-knife" || variant === "rescan-unhideable-knife") {
         const nested = {name: "刀版", typename: "Layer", parent: print, visible: true, pageItems: []};
         print.layers = [nested];
@@ -2363,7 +2446,7 @@ const variants = [
     "mixed", "legacy", "explicit-layer", "explicit-assignment", "explicit-empty-path",
     "partial-edge", "inside", "crossed-tab", "straddling-group", "duplicate-tab",
     "hidden-group", "non-stroke-group", "ambiguous-group", "invalid-point", "inventory-limit", "save-failure",
-    "ordinary-dirty", "rescan-primary", "rescan-primary-empty", "rescan-dirty", "rescan-nested-knife",
+    "ordinary-dirty", "rescan-primary", "rescan-primary-empty", "rescan-dirty", "rescan-dirty-art", "rescan-nested-knife",
     "rescan-unhideable-knife", "rescan-save-failure", "rescan-explicit-layer", "rescan-explicit-tag", "rescan-ambiguous-group",
 ];
 process.stdout.write(JSON.stringify(Object.fromEntries(variants.map(name => [name, run(name)]))));
@@ -2391,14 +2474,15 @@ process.stdout.write(JSON.stringify(Object.fromEntries(variants.map(name => [nam
     assert mixed == legacy
     assert outputs["rescan-primary"] == outputs["ordinary-dirty"]
     assert outputs["rescan-primary-empty"] == legacy
-    for variant, expected_edges in [("rescan-dirty", 1), ("rescan-nested-knife", 2)]:
+    for variant, expected_edges in [("rescan-dirty", 1), ("rescan-dirty-art", 1), ("rescan-nested-knife", 2)]:
         rescanned = outputs.pop(variant)
         result = rescanned["result.json"]
         assert result["success"] and result["mixed_dieline_found"], variant
         assert result["semantic_edge_count"] == expected_edges
         assert result["source_ai"] == "source.ai"
         assert rescanned["mixed.json"] == structure
-        assert rescanned["mixed.pdf"] == ["degenerate", "ornament", "printing"]
+        supplement = ["back-art"] if variant == "rescan-dirty-art" else []
+        assert rescanned["mixed.pdf"] == supplement + ["degenerate", "ornament", "printing"]
         assert "full.pdf" not in rescanned
         assert "structure.json" not in rescanned
         assert "artwork.pdf" not in rescanned
