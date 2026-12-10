@@ -19,7 +19,7 @@ import {
   type CompressionPolicySnapshot,
   type CompressionMediaType,
 } from "./compressionPolicy.js";
-import { pdfboxJar, probeResourceLimits, qpdfVersionMatches, type CompressionCapability } from "./compressionProbe.js";
+import { isFile, pdfboxJar, qpdfVersionMatches, resolveExecutable, type CompressionCapability } from "./compressionProbe.js";
 import type { CompressionFileRecord } from "./compressionStore.js";
 
 const TOOL_DIR = join(dirname(fileURLToPath(import.meta.url)), "../tools/compression");
@@ -49,14 +49,15 @@ type JobRequest = {
   signal: AbortSignal;
   capability: CompressionCapability;
   processObserver?: CompressionProcessObserver;
-  policy?: CompressionPolicySnapshot;
+};
+
+type ResolvedJob = JobRequest & {
+  policy: CompressionPolicySnapshot;
+  python: string;
 };
 
 type ToolStop = { stop: CompressionJobResult };
 type ToolOk = { status: number; stdout: string };
-
-let pythonPath: string | null | undefined;
-
 
 export function imageWorkerCommand(input: string, output: string, media: CompressionMediaType, policy: CompressionPolicySnapshot = COMPRESSION_POLICY): string[] {
   return [process.execPath, WORKER, "--input", input, "--output", output, "--media", media, "--max-pixels", String(policy.max_image_pixels), "--max-decode-bytes", String(policy.max_image_decode_bytes)];
@@ -95,24 +96,6 @@ export function assertCompressionArgv(args: readonly string[]): void {
   }
 }
 
-function resolveExecutable(name: string): string | null {
-  if (!name) return null;
-  if (name.includes("/") || name.includes("\\")) return statOk(name) ? name : null;
-  const finder = process.platform === "win32" ? "where" : "which";
-  const run = spawnSync(finder, [name], { encoding: "utf8", timeout: 3_000, windowsHide: true });
-  if (run.status !== 0) return null;
-  const found = (run.stdout || "").split(/\r?\n/).map((item) => item.trim()).find((item) => item && statOk(item));
-  return found || null;
-}
-
-function statOk(path: string): boolean {
-  try {
-    return statSync(path).isFile();
-  } catch {
-    return false;
-  }
-}
-
 function resolvePinnedQpdf(): string | null {
   const path = resolveExecutable("qpdf");
   if (!path) return null;
@@ -125,17 +108,10 @@ function none(status: CompressionFileStatus, reason: string): CompressionJobResu
   return { status, reason, publish: "none" };
 }
 
-function pythonBin(): string | null {
-  if (pythonPath === undefined) pythonPath = probeResourceLimits().python;
-  return pythonPath;
-}
-
-function runContained(command: string[], request: Pick<JobRequest, "signal" | "processObserver" | "policy">, workDir?: string): Promise<ToolStop | ToolOk> {
-  const { signal, processObserver } = request;
+function runContained(command: string[], request: Pick<ResolvedJob, "signal" | "processObserver" | "policy" | "python">, workDir?: string): Promise<ToolStop | ToolOk> {
+  const { signal, processObserver, python } = request;
   if (signal.aborted) return Promise.resolve({ stop: none("failed", "timed_out") });
   assertCompressionArgv(command);
-  const python = pythonBin();
-  if (!python) return Promise.resolve({ stop: none("failed", "platform_budget_unavailable") });
   const args = containArgs(command, workDir, request.policy);
   const execution = processObserver?.begin();
   if (execution) args.splice(args.indexOf("--"), 0, "--compression-token", execution.token, "--closed-file", execution.closePath);
@@ -224,7 +200,7 @@ function isStop(value: ToolStop | ToolOk): value is ToolStop {
   return "stop" in value;
 }
 
-async function executeImage(request: JobRequest): Promise<CompressionJobResult> {
+async function executeImage(request: ResolvedJob): Promise<CompressionJobResult> {
   mkdirSync(dirname(request.outputPath), { recursive: true });
   const run = await runContained(
     imageWorkerCommand(request.sourcePath, request.outputPath, request.file.media_type, request.policy),
@@ -246,11 +222,11 @@ async function executeImage(request: JobRequest): Promise<CompressionJobResult> 
   return { status: "succeeded", reason: null, publish: "output" };
 }
 
-async function qpdfCode(qpdf: string, args: string[], request: JobRequest): Promise<ToolStop | ToolOk> {
+async function qpdfCode(qpdf: string, args: string[], request: ResolvedJob): Promise<ToolStop | ToolOk> {
   return runContained([qpdf, ...args], request);
 }
 
-async function pageCount(qpdf: string, path: string, request: JobRequest): Promise<number | CompressionJobResult> {
+async function pageCount(qpdf: string, path: string, request: ResolvedJob): Promise<number | CompressionJobResult> {
   const run = await qpdfCode(qpdf, ["--show-npages", path], request);
   if (isStop(run)) return run.stop;
   const checked = interpretQpdfExit("check", run.status);
@@ -268,12 +244,12 @@ function javaStop(status: number): CompressionJobResult | null {
   return none("failed", "interrupted");
 }
 
-async function executePdf(request: JobRequest): Promise<CompressionJobResult> {
-  const policy = request.policy!;
+async function executePdf(request: ResolvedJob): Promise<CompressionJobResult> {
+  const policy = request.policy;
   const qpdf = resolvePinnedQpdf();
   const java = resolveExecutable("java");
   const jar = pdfboxJar();
-  if (!qpdf || !java || !jar || !statOk(JAVA_SOURCE)) return none("failed", "dependency_missing");
+  if (!qpdf || !java || !jar || !isFile(JAVA_SOURCE)) return none("failed", "dependency_missing");
   const password = await qpdfCode(qpdf, ["--requires-password", request.sourcePath], request);
   if (isStop(password)) return password.stop;
   const passwordResult = interpretQpdfExit("requires_password", password.status);
@@ -413,13 +389,14 @@ async function executePdf(request: JobRequest): Promise<CompressionJobResult> {
 }
 
 export async function runCompressionJob(request: JobRequest): Promise<CompressionJobResult> {
+  if (request.capability.budget !== "enforced") return none("failed", "platform_budget_unavailable");
   const policy = effectiveCompressionPolicy(request.file);
   if (!policy) return none("failed", "policy_unavailable");
-  request = { ...request, policy };
   if (!compressionFileReady(request.file.media_type, request.capability, policy)) {
     return none("failed", "dependency_missing");
   }
   if (request.signal.aborted) return none("failed", "timed_out");
-  if (request.file.media_type === "application/pdf") return executePdf(request);
-  return executeImage(request);
+  const resolved = { ...request, policy, python: request.capability.python };
+  if (request.file.media_type === "application/pdf") return executePdf(resolved);
+  return executeImage(resolved);
 }

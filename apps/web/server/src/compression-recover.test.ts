@@ -38,6 +38,7 @@ function ready() {
   return {
     budget: "enforced" as const,
     mechanism: "test",
+    python: process.execPath,
     toolsReady: true,
     missing: [] as string[],
     diskFreeBytes: 8 * 1024 * 1024 * 1024,

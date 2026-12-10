@@ -6,7 +6,7 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import sharp from "sharp";
 import { compressionPolicyFingerprint, compressionPolicySnapshot, compressionFileReady, compressionToolsForMedia } from "./compressionPolicy.js";
-import { QPDF_REQUIRED_VERSION, qpdfVersionMatches, toolGenerationOf, budgetFromProbe } from "./compressionProbe.js";
+import { QPDF_REQUIRED_VERSION, qpdfVersionMatches, toolGenerationOf, budgetFromProbe, resolveExecutable } from "./compressionProbe.js";
 import { setCompressionExecutorForTest, executeCompressionFile } from "./compressionExecute.js";
 import { qpdfLosslessArgs } from "./compressionModel.js";
 import {
@@ -138,6 +138,8 @@ describe("compression tools", () => {
     const output = join(dir, "a-out.jpg");
     await sharp({ create: { width: 3, height: 3, channels: 3, background: "white" } }).jpeg().toFile(source);
     setCompressionExecutorForTest(null);
+    const python = resolveExecutable("python3") ?? resolveExecutable("python");
+    assert.ok(python, "a local Python interpreter is required");
     const result = await executeCompressionFile({
       batchId: "abcabcabcabc",
       file: {
@@ -161,6 +163,7 @@ describe("compression tools", () => {
       capability: {
         budget: "enforced",
         mechanism: "test",
+        python,
         toolsReady: true,
         missing: [],
         diskFreeBytes: 8 * 1024 * 1024 * 1024,
@@ -202,7 +205,7 @@ function statOk(path: string): boolean {
 }
 
 it("requires the executed tree budget and group budget, never accepted rlimit flags", () => {
-  assert.equal(budgetFromProbe({ as: true, rss: true, data: true } as never).budget, "unavailable");
+  assert.equal(budgetFromProbe({ as: true, rss: true, data: true }).budget, "unavailable");
   const proof = { enforced: true, mechanism: "windows-job-commit+tree-rss-monitor", tree_bytes: 768 * 1024 ** 2, group_bytes: 1024 ** 3 };
   assert.equal(budgetFromProbe(proof).budget, "enforced");
   assert.equal(budgetFromProbe({ ...proof, group_bytes: undefined }).budget, "unavailable");

@@ -1,8 +1,8 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, statfsSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statfsSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { pythonBin } from "./settings.js";
 import { DATA_DIR } from "./config.js";
@@ -16,11 +16,15 @@ import {
 const require = createRequire(import.meta.url);
 const CONTAIN = join(dirname(fileURLToPath(import.meta.url)), "../tools/compression/contain.py");
 
-export type CompressionBudget = "enforced" | "unavailable";
+type EnforcedBudget = { budget: "enforced"; mechanism: string };
+const UNAVAILABLE_BUDGET = { budget: "unavailable", mechanism: "platform-budget-unavailable" } as const;
+type BudgetDecision = EnforcedBudget | typeof UNAVAILABLE_BUDGET;
 
-export type CompressionCapability = {
-  budget: CompressionBudget;
-  mechanism: string;
+type CompressionSupervisor =
+  | (EnforcedBudget & { python: string })
+  | (typeof UNAVAILABLE_BUDGET & { python: null });
+
+export type CompressionCapability = CompressionSupervisor & {
   toolsReady: boolean;
   missing: string[];
   diskFreeBytes: number;
@@ -32,13 +36,6 @@ export type CompressionCapability = {
     java: string | null;
     pdfbox: string | null;
   };
-};
-
-export type RlimitProbe = {
-  enforced: boolean;
-  mechanism: string;
-  tree_bytes?: number;
-  group_bytes?: number;
 };
 
 /** PDF 结构优化依赖固定的 qpdf 发行版本，避免 PATH 漂移改变产物语义。 */
@@ -72,40 +69,81 @@ function pythonCandidates(): string[] {
   ].filter((item) => item.length > 0);
 }
 
-/** 真实执行 contain.py --probe。文件大小和 CPU 限制不算驻留内存预算。 */
-export function probeResourceLimits(): { report: RlimitProbe | null; python: string | null } {
-  if (!existsSync(CONTAIN)) return { report: null, python: null };
-  for (const python of pythonCandidates()) {
-    const run = spawnSync(python, [CONTAIN, "--probe"], {
+export function isFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function resolveExecutable(name: string): string | null {
+  if (!name) return null;
+  if (name.includes("/") || name.includes("\\")) return isFile(name) ? resolve(name) : null;
+  const finder = process.platform === "win32" ? "where" : "which";
+  const run = spawnSync(finder, [name], { encoding: "utf8", timeout: 3_000, windowsHide: true });
+  if (run.error || run.status !== 0) return null;
+  const found = (run.stdout || "").split(/\r?\n/).map((item) => item.trim()).find((item) => item && isFile(item));
+  return found ? resolve(found) : null;
+}
+
+function pythonReport(python: string, flag: "--identify" | "--probe") {
+  try {
+    const run = spawnSync(python, [CONTAIN, flag], {
       encoding: "utf8",
       timeout: 5_000,
       windowsHide: true,
     });
-    if (run.status !== 0 || !run.stdout) continue;
-    try {
-      const parsed = JSON.parse(run.stdout) as Partial<RlimitProbe>;
-      return {
-        python,
-        report: {
-          enforced: parsed.enforced === true,
-          mechanism: typeof parsed.mechanism === "string" ? parsed.mechanism : "platform-budget-unavailable",
-          tree_bytes: parsed.tree_bytes,
-          group_bytes: parsed.group_bytes,
-        },
-      };
-    } catch {
-      continue;
-    }
+    if (run.error || run.status !== 0 || !run.stdout) return null;
+    const parsed: unknown = JSON.parse(run.stdout);
+    if (!parsed || typeof parsed !== "object" || !("pid" in parsed) ||
+        typeof parsed.pid !== "number" || !Number.isSafeInteger(parsed.pid) || parsed.pid <= 0) return null;
+    return {
+      matchesPid: parsed.pid === run.pid,
+      report: parsed as Record<string, unknown>,
+    };
+  } catch {
+    return null;
   }
-  return { report: null, python: null };
 }
 
-export function budgetFromProbe(report: RlimitProbe | null): { budget: CompressionBudget; mechanism: string } {
+function directPython(candidate: string, checked: Set<string>): string | null {
+  const python = resolveExecutable(candidate);
+  if (!python || checked.has(python)) return null;
+  checked.add(python);
+  const identity = pythonReport(python, "--identify");
+  if (!identity) return null;
+  if (identity.matchesPid) return python;
+  // Windows venv redirectors launch CPython in a separate process.
+  const base = identity.report.base_executable;
+  if (typeof base !== "string" || !isAbsolute(base)) return null;
+  const direct = resolve(base);
+  if (checked.has(direct)) return null;
+  checked.add(direct);
+  return pythonReport(direct, "--identify")?.matchesPid ? direct : null;
+}
+
+function probeResourceLimits(): CompressionSupervisor {
+  const unavailable = { ...UNAVAILABLE_BUDGET, python: null };
+  if (!existsSync(CONTAIN)) return unavailable;
+  const checked = new Set<string>();
+  for (const candidate of new Set(pythonCandidates())) {
+    const python = directPython(candidate, checked);
+    if (!python) continue;
+    const proof = pythonReport(python, "--probe");
+    if (!proof?.matchesPid) continue;
+    const decision = budgetFromProbe(proof.report);
+    if (decision.budget === "enforced") return { ...decision, python };
+  }
+  return unavailable;
+}
+
+export function budgetFromProbe(report: Record<string, unknown> | null): BudgetDecision {
   if (report?.enforced === true && report.tree_bytes === COMPRESSION_RSS_BYTES && report.group_bytes === COMPRESSION_GROUP_RSS_BYTES
-      && ["windows-job-commit+tree-rss-monitor", "cgroup-v2-memory.max"].includes(report.mechanism)) {
+      && (report.mechanism === "windows-job-commit+tree-rss-monitor" || report.mechanism === "cgroup-v2-memory.max")) {
     return { budget: "enforced", mechanism: report.mechanism };
   }
-  return { budget: "unavailable", mechanism: "platform-budget-unavailable" };
+  return UNAVAILABLE_BUDGET;
 }
 
 function commandVersion(command: string, args: string[]): string | null {
@@ -165,8 +203,7 @@ export function toolGenerationOf(input: {
 
 export function assessCapabilityNow(): CompressionCapability {
   if (override) return override;
-  const probed = probeResourceLimits();
-  const decision = budgetFromProbe(probed.report);
+  const decision = probeResourceLimits();
   const versions = {
     sharp: sharpVersion(),
     qpdf: commandVersion("qpdf", ["--version"]),
@@ -181,8 +218,7 @@ export function assessCapabilityNow(): CompressionCapability {
   ].filter((item) => item.length > 0);
   const disk = diskFreeBytes();
   const value: CompressionCapability = {
-    budget: decision.budget,
-    mechanism: decision.mechanism,
+    ...decision,
     toolsReady: decision.budget === "enforced" && missing.length === 0 && disk >= COMPRESSION_REQUIRED_FREE_BYTES,
     missing,
     diskFreeBytes: disk,

@@ -35,8 +35,5 @@ export function setCompressionExecutorForTest(executor: CompressionExecutor | nu
  */
 export async function executeCompressionFile(request: CompressionExecuteRequest): Promise<CompressionExecuteResult> {
   if (testExecutor) return testExecutor(request);
-  if (request.capability.budget !== "enforced") {
-    return { status: "failed", reason: "platform_budget_unavailable", publish: "none" };
-  }
   return runCompressionJob(request);
 }

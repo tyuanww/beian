@@ -92,6 +92,8 @@ UI 等待：`shouldShowWaitCard`（`queued` | `running` | `comparing`；`done`/`
 
 压缩工具须先证明可用的进程容器再领任务：Windows 复用有归属的 Job Object（聚合 commit 上限并采样 RSS），Linux 使用获授权的 cgroup v2；不能用 macOS RLIMIT 或一个 probe 标签冒充整树内存限制。所有取消等待归属子树退出，stdout/stderr、时间、候选/尝试磁盘都有边界。初值、具体执行器及许可记录随 compression 模块维护；Windows RSS/磁盘监控的现场行为仍须单独取证，不由 Mac 单测证明。
 
+压缩能力先识别实际运行的 Python。虚拟环境启动器转发到另一进程时，继续检查 Python 报告的基础解释器。候选须同时通过 PID 与资源容器检查，失败时尝试下一个候选。能力记录保存通过验证的绝对路径，同一文件的全部压缩步骤使用该路径。退出回执须匹配本次执行令牌，已登记 PID 时还须匹配 PID。启动后尚未来得及登记 PID 的恢复路径仍按本次令牌核对关闭回执。
+
 ## 审稿原生前置
 
 新审稿/对红输入含 Illustrator 私有数据提示时，由 jobs 在 OCR 前准备原生请求；提示仅用于分流，不能作文字可信证明。关闭证据和稿面覆盖检查通过后，原生文字可以成为本次审稿主来源并跳过百度 OCR；覆盖不足或页面含大面积图片时继续既有 OCR 回退。queued 前置不占 OCR 执行槽，与结构/净版按 FIFO 共享 Illustrator 槽。120 秒仅限制未派发的排队，过期用 native_busy 继续 OCR；派发后按原有 1260 秒生命周期，超时保留桥接和围栏，不把杀进程当关闭。
