@@ -3217,6 +3217,7 @@ function finishStructure(id: string, startedAt: string, result: RunPythonResult)
   }
   if (live.illustrator === id) live.illustrator = null;
   delete job.job_pid;
+  delete job.structure_input_retry_started_at;
   job.job_finished_at = nowIso();
   if (result.timedOut) {
     markMockupFailed(job, "这一单结构识别超时，请稍后重试");

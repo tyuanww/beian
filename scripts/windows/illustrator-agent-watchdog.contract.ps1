@@ -13,7 +13,9 @@ if (@($parseErrors).Count -ne 0) { throw "illustrator-agent.ps1 did not parse cl
 $wanted = @(
   "Get-JsonProperty", "Test-KillForbiddenStage", "Get-JobOutputSnapshot", "Update-SaveWatch",
   "Select-IdentityMatch", "Select-JobIllustratorIdentity", "Select-WindowlessZombies",
-  "Stop-IdentifiedIllustrator", "Remove-JobPartialOutputs", "Get-RestartBudget", "Register-WatchdogRestart"
+  "Stop-IdentifiedIllustrator", "Remove-JobPartialOutputs", "Get-RestartBudget", "Register-WatchdogRestart",
+  "Resolve-DataPath", "Read-JsonFile", "Get-SourceSha256", "New-SourceRescanSnapshot", "Remove-SourceRescanSnapshot",
+  "Get-JobProgressPath", "Invoke-RunRequest"
 )
 $functions = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false) |
   Where-Object { $wanted -contains $_.Name })
@@ -147,6 +149,77 @@ try {
   if (-not $capped) { throw "corrupt restart history must fail closed" }
 } finally {
   Remove-Item -LiteralPath $RuntimeDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# 7. Source rescan hands off only the digest-bound copy, even if the uploaded source changes.
+$DataRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("aiwd-source-" + [Guid]::NewGuid().ToString("N"))
+$RuntimeDir = Join-Path $DataRoot "runtime"
+$ExporterRoot = Join-Path $DataRoot "exporters"
+$Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+$CleanupReserveMs = 30000
+$AgentSessionId = 1
+$originalPath = Join-Path $DataRoot "source.ai"
+$originalText = "approved source bytes"
+$jobPath = Join-Path $DataRoot "job.json"
+$probe = [ordered]@{
+  document_count = 0; documents = @(); illustrator_version = "test"; warmup_elapsed_ms = 0
+  processes = @([PSCustomObject]@{ pid = 15628; start_time_utc = $started; matches_executable = $true; window_handle = 100; window_title = "test" })
+}
+$script:changeDuringWarmup = $true
+$script:bridgeInvocations = 0
+
+function Get-IllustratorExecutable { return (Join-Path $DataRoot "Illustrator.exe") }
+function Ensure-Illustrator([string]$Executable, [DateTime]$Deadline, [int]$Reserve) {
+  if ($script:changeDuringWarmup) { [System.IO.File]::WriteAllText($originalPath, "replaced during warm-up") }
+  return $probe
+}
+function Assert-NoOpenDocuments([object]$Probe) {
+  if ($Probe.document_count -ne 0) { throw "test probe unexpectedly has an open document" }
+}
+function Bind-RuntimeJsx([string]$ExporterPath, [string]$ConfigPath) { return $ConfigPath }
+function Invoke-JobCscript([string]$RuntimePath, [object]$Config, [DateTime]$Deadline, [string]$Executable, [object]$Identity) {
+  $script:bridgeInvocations++
+  $bound = Read-JsonFile $RuntimePath
+  if ($bound.source_ai -ne $originalPath -or $bound.open_source_ai -eq $originalPath) { throw "runtime uses the mutable source" }
+  if ((Split-Path -Parent $bound.open_source_ai) -ne (Split-Path -Parent $originalPath)) { throw "relative links see a different directory" }
+  [System.IO.File]::WriteAllText($originalPath, "replaced just before opening")
+  if ([System.IO.File]::ReadAllText($bound.open_source_ai) -ne $originalText) { throw "bound input differs from the approved bytes" }
+  $script:boundSnapshot = $bound.open_source_ai
+  return [PSCustomObject]@{ SaveStalled = $false; ExitCode = 0; TimedOut = $false; LeftRunning = $false }
+}
+function Invoke-BridgeProbe([DateTime]$Deadline, [int]$Reserve) {
+  return [ordered]@{ document_count = 0; documents = @() }
+}
+function Read-JobSidecar([string]$Path, [string]$AttemptId) { return [PSCustomObject]@{ success = $true; stage = "closing" } }
+function Assert-IllustratorProcessIdentity([object[]]$Processes, [string]$Executable) {}
+
+[void](New-Item -ItemType Directory -Path $RuntimeDir -Force)
+try {
+  [System.IO.File]::WriteAllText($originalPath, $originalText)
+  $job = [ordered]@{
+    application = Get-IllustratorExecutable
+    source_rescan = $true; source_ai = $originalPath; source_sha256 = Get-SourceSha256 $originalPath
+    attempt_id = "12345678901234567890123456789012"; structure_json = (Join-Path $DataRoot "structure.json")
+    result_json = (Join-Path $DataRoot "result.json"); debug_log = (Join-Path $DataRoot "debug.log")
+  }
+  Write-Utf8File $jobPath ($job | ConvertTo-Json -Compress)
+  $request = [PSCustomObject]@{ config_path = $jobPath; exporter = "structure" }
+  $stale = $false
+  try {
+    Invoke-RunRequest $request $now.AddMinutes(1) | Out-Null
+  } catch {
+    $stale = $_.Exception.Data["AgentCode"] -eq "packaging_structure_selection_stale"
+  }
+  if (-not $stale -or $script:bridgeInvocations -ne 0) { throw "source changed during warm-up reached the bridge" }
+  if (@(Get-ChildItem -LiteralPath $DataRoot -Filter "illustrator-source-*").Count -ne 0) { throw "rejected source left a snapshot" }
+
+  $script:changeDuringWarmup = $false
+  [System.IO.File]::WriteAllText($originalPath, $originalText)
+  $observed = Invoke-RunRequest $request $now.AddMinutes(1)
+  if ($observed.document_count -ne 0 -or $script:bridgeInvocations -ne 1) { throw "bound source did not complete" }
+  if (Test-Path -LiteralPath $script:boundSnapshot) { throw "closed source left a snapshot" }
+} finally {
+  Remove-Item -LiteralPath $DataRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 Write-Output "illustrator-agent watchdog contract ok"

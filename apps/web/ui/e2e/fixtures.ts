@@ -101,30 +101,7 @@ export type SyntheticMockup = {
   structure_status?: "analyzing" | "review_required" | "unsupported" | "ready";
   structure_code?: string;
   structure_message?: string;
-  structure_input?: {
-    schema: "packaging-structure-input-candidates/2";
-    proposal_layers: Array<{
-      id: string;
-      name: string;
-      stroke_only_path_count: number;
-    }>;
-    selected_ids: string[];
-    truncated: boolean;
-    image_url?: string;
-    preview_plates?: Array<{ id: string; name: string }>;
-    preview?: {
-      schema: "illustrator-layer-preview/1";
-      page_size_points: [number, number];
-      layers: Array<{
-        candidate_id: string;
-        paths: Array<{
-          closed: boolean;
-          points: Array<[number, number, number, number, number, number]>;
-        }>;
-        truncated: boolean;
-      }>;
-    };
-  };
+  structure_input?: import("../src/api").MockupJob["structure_input"];
   structure_preview?: {
     page_size_mm?: [number, number];
     image_url?: string;
@@ -216,6 +193,7 @@ export type SyntheticApi = {
   /** 下一次 /decision 或 /complete 之前，模拟别人先把这单签字/退回了。 */
   otherCompletesNext: { by: string; kind: "signed" | "rework" | null; at?: string } | null;
   loseNextUploadResponse: boolean;
+  loseNextStructureInputResponse: boolean;
   holdNextUploadComplete: boolean;
   expireNextTaskStart: boolean;
   expireNextMockupStart: boolean;
@@ -307,6 +285,32 @@ function json(route: Route, body: unknown, status = 200) {
   return route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
 }
 
+type SyntheticStructureInput = {
+  mode: "layers" | "source";
+  candidateIds: string[];
+  retryStartedAt: string | null | undefined;
+};
+
+function parseSyntheticStructureInput(body: unknown): SyntheticStructureInput | undefined {
+  if (!body || typeof body !== "object") return;
+  const mode = "mode" in body ? body.mode : undefined;
+  const candidateIds = "candidate_ids" in body ? body.candidate_ids : undefined;
+  const retryStartedAt = "retry_started_at" in body ? body.retry_started_at : undefined;
+  if (retryStartedAt !== undefined && retryStartedAt !== null && typeof retryStartedAt !== "string") return;
+  if (mode === "source" && !("candidate_ids" in body) && retryStartedAt !== undefined) {
+    return { mode, candidateIds: [], retryStartedAt };
+  }
+  if (mode === undefined && Array.isArray(candidateIds) && candidateIds.length >= 1 && candidateIds.length <= 16
+    && candidateIds.every((id) => typeof id === "string" && /^proposal-layer-[0-9a-f]{16}$/.test(id))
+    && new Set(candidateIds).size === candidateIds.length) {
+    return { mode: "layers", candidateIds, retryStartedAt };
+  }
+}
+
+function sameCandidateIds(left: string[], right: string[]): boolean {
+  return left.length === right.length && left.every((id) => right.includes(id));
+}
+
 function multipartFiles(request: Request) {
   const body = request.postDataBuffer()?.toString("utf8") || "";
   const files = [...body.matchAll(/name="(excel|pdf|file|ai)"; filename="([^"]+)"/g)].map((match) => ({
@@ -353,6 +357,7 @@ async function installSyntheticApi(page: Page, state: SyntheticApi) {
   let receiptSequence = 0;
   let taskSequence = 0;
   let mockupSequence = 0;
+  const structureInputRequests = new Map<string, SyntheticStructureInput>();
 
   await page.route("**/api/**", async (route) => {
     const request = route.request();
@@ -718,21 +723,48 @@ async function installSyntheticApi(page: Page, state: SyntheticApi) {
       if (structureInputPath && method === "POST") {
         const mockup = state.mockups.find((item) => item.id === structureInputPath[1]);
         if (!mockup) return json(route, { detail: "合成打样不存在" }, 404);
-        const data = (body || {}) as { candidate_ids?: unknown };
-        const candidateIds = data.candidate_ids;
-        const allowed = new Set(mockup.structure_input?.proposal_layers.map((item) => item.id) || []);
-        if (
-          !Array.isArray(candidateIds)
-          || candidateIds.length < 1
-          || candidateIds.length > 16
-          || candidateIds.some((id) => typeof id !== "string" || !allowed.has(id))
-        ) {
-          return json(route, { detail: "合成结构层选择无效" }, 400);
+        const input = parseSyntheticStructureInput(body);
+        const invalid = { detail: "合成结构层选择无效", code: "packaging_structure_selection_invalid" };
+        const stale = { detail: "结构识别结果已变化，请刷新后重试", code: "packaging_structure_selection_stale" };
+        if (!input) return json(route, invalid, 400);
+
+        const { mode, candidateIds, retryStartedAt } = input;
+        const current = mockup.structure_input;
+        if (mockup.structure_status !== "review_required" || mockup.job_status !== "waiting_input") {
+          const prior = structureInputRequests.get(mockup.id);
+          if (prior?.mode === mode && sameCandidateIds(prior.candidateIds, candidateIds)) {
+            const legacy = mode === "layers" && retryStartedAt === undefined;
+            const inFlight = mockup.structure_status === "analyzing"
+              && (mockup.job_status === "queued" || mockup.job_status === "running");
+            if (legacy || (inFlight && prior.retryStartedAt === retryStartedAt)) return json(route, mockup);
+          }
+          return json(route, stale, 409);
         }
+        if (retryStartedAt !== undefined && retryStartedAt !== (mockup.job_started_at ?? null)) {
+          return json(route, stale, 409);
+        }
+        if (current?.source_scan === "unavailable") {
+          return json(route, {
+            detail: "原稿已缺失或变化，请重新上传。",
+            code: "packaging_structure_source_unavailable",
+          }, 409);
+        }
+        if (mode === "source" && current?.source_scan !== "available") return json(route, stale, 409);
+        if (mode === "layers") {
+          if (!current || candidateIds.some((id) => !current.proposal_layers.some((layer) => layer.id === id))) {
+            return json(route, invalid, 400);
+          }
+          if (retryStartedAt === undefined && sameCandidateIds(candidateIds, current.selected_ids)) return json(route, mockup);
+        }
+        structureInputRequests.set(mockup.id, input);
         mockup.status = "queued";
         mockup.job_status = "queued";
         mockup.structure_status = "analyzing";
         mockup.structure_input = undefined;
+        if (state.loseNextStructureInputResponse) {
+          state.loseNextStructureInputResponse = false;
+          return route.abort("connectionreset");
+        }
         return json(route, mockup);
       }
       if (structurePath && method === "POST") {
@@ -841,6 +873,7 @@ export const test = base.extend<{ syntheticApi: SyntheticApi }>({
       completeFailBody: null,
       otherCompletesNext: null,
       loseNextUploadResponse: false,
+      loseNextStructureInputResponse: false,
       holdNextUploadComplete: false,
       expireNextTaskStart: false,
       expireNextMockupStart: false,

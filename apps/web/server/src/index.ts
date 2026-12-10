@@ -104,6 +104,7 @@ import {
   printFacesZipEntries,
   getJob,
   isMockupJobFile,
+  isStructureInputCandidateIds,
   isStructureProposalId,
   isWhiteFile,
   mockupFileBrokenMessage,
@@ -114,10 +115,13 @@ import {
   readMockupFromDisk,
   prepareStructureConfirmation,
   prepareStructureInputSelection,
+  prepareStructureSourceRescan,
+  StructureInputSourceUnavailable,
   queueMockup,
   finishStructureConfirmation,
   uniquePublishedNetId,
   structureConfirmationFailureStatus,
+  type MockupJob,
   type StructureAnchorDecision,
   type StructureConfirmationDecision,
   isGenerationManagedMockup,
@@ -190,7 +194,7 @@ type NodeBindings = HttpBindings | Http2Bindings;
 type Env = { Bindings: NodeBindings; Variables: { session: Session; uploadTrace?: UploadTrace } };
 
 const app = new Hono<Env>();
-const VERSION = "0.31.1.43";
+const VERSION = "0.31.1.44";
 
 const STRUCTURE_INPUT_BODY_BYTES = 16 * 1024;
 
@@ -1073,6 +1077,44 @@ app.post("/api/mockups/start", async (c) => {
   });
 });
 
+type StructureInputRequest =
+  | { mode: "layers"; candidateIds: string[]; retryStartedAt?: string | null }
+  | { mode: "source"; retryStartedAt: string | null };
+
+function parseStructureInputRequest(value: unknown): StructureInputRequest {
+  const body = value && typeof value === "object" ? value : {};
+  const mode = "mode" in body ? body.mode : undefined;
+  const candidateIds = "candidate_ids" in body ? body.candidate_ids : undefined;
+  const retryStartedAt = "retry_started_at" in body ? body.retry_started_at : undefined;
+  if (mode === "source" && !("candidate_ids" in body) && (retryStartedAt === null || typeof retryStartedAt === "string")) {
+    return { mode, retryStartedAt };
+  }
+  if (
+    mode === undefined && isStructureInputCandidateIds(candidateIds)
+    && (retryStartedAt === undefined || retryStartedAt === null || typeof retryStartedAt === "string")
+  ) {
+    return { mode: "layers", candidateIds, retryStartedAt };
+  }
+  throw new ApiProblem(
+    400,
+    "packaging_structure_selection_invalid",
+    mode === "source" ? "请刷新后从原稿重新识别" : "请选择 1–16 个当前稿件列出的结构图层",
+  );
+}
+
+function matchesStructureInputRequest(job: MockupJob, input: StructureInputRequest): boolean {
+  if (input.retryStartedAt !== undefined && (
+    job.structure_status !== "analyzing"
+    || (job.job_status !== "queued" && job.job_status !== "running")
+    || job.structure_input_retry_started_at !== input.retryStartedAt
+  )) return false;
+  const currentSelection = job.structure_input_selection_ids;
+  if (!Array.isArray(currentSelection)) return false;
+  if (input.mode === "source") return currentSelection.length === 0;
+  return currentSelection.length === input.candidateIds.length
+    && currentSelection.every((value) => input.candidateIds.includes(value));
+}
+
 app.post(
   "/api/mockups/:id/structure/input",
   async (c, next) => {
@@ -1091,44 +1133,22 @@ app.post(
   }),
   async (c) => {
     const id = assertTid(c.req.param("id"));
-    const rawBody: unknown = await c.req.json().catch(() => ({}));
-    const body = rawBody && typeof rawBody === "object" ? rawBody : {};
-    const candidateIds = "candidate_ids" in body ? body.candidate_ids : undefined;
-    const retryStartedAt = "retry_started_at" in body ? body.retry_started_at : undefined;
-    const retryCurrent = retryStartedAt !== undefined;
-    if (
-      !Array.isArray(candidateIds)
-      || candidateIds.length < 1
-      || candidateIds.length > 16
-      || candidateIds.some((value) => typeof value !== "string" || !/^proposal-layer-[0-9a-f]{16}$/.test(value))
-      || new Set(candidateIds).size !== candidateIds.length
-      || (retryCurrent && retryStartedAt !== null && typeof retryStartedAt !== "string")
-    ) {
-      throw new ApiProblem(
-        400,
-        "packaging_structure_selection_invalid",
-        "请选择 1–16 个当前稿件列出的结构图层",
-      );
-    }
+    const input = parseStructureInputRequest(await c.req.json().catch(() => ({})));
     const s = need(c, "confirm_structure", "当前账号不能选择包装结构层");
     if (s.role !== "admin") {
       throw new HTTPException(403, { message: "当前账号不能选择包装结构层" });
     }
     const job = getJob(id);
     if (!job) throw new HTTPException(404, { message: "没有这单打样" });
-    const currentSelection = job.structure_input_selection_ids;
-    const sameSelection = Array.isArray(currentSelection)
-      && currentSelection.length === candidateIds.length
-      && currentSelection.every((value) => candidateIds.includes(value));
     if (job.structure_status !== "review_required" || job.job_status !== "waiting_input") {
-      if (sameSelection) return c.json(decorateQueueAhead([publishMockup(job, s)])[0]);
+      if (matchesStructureInputRequest(job, input)) return c.json(decorateQueueAhead([publishMockup(job, s)])[0]);
       throw new ApiProblem(
         409,
         "packaging_structure_selection_stale",
         "这单当前没有待选择的包装结构层",
       );
     }
-    if (retryCurrent && (!sameSelection || (job.job_started_at ?? null) !== retryStartedAt)) {
+    if (input.retryStartedAt !== undefined && (job.job_started_at ?? null) !== input.retryStartedAt) {
       throw new ApiProblem(
         409,
         "packaging_structure_selection_stale",
@@ -1139,8 +1159,13 @@ app.post(
     try {
       let selection: ReturnType<typeof prepareStructureInputSelection>;
       try {
-        selection = prepareStructureInputSelection(job, candidateIds, retryCurrent);
+        selection = input.mode === "source"
+          ? prepareStructureSourceRescan(job, input.retryStartedAt)
+          : prepareStructureInputSelection(job, input.candidateIds, input.retryStartedAt);
       } catch (error) {
+        if (error instanceof StructureInputSourceUnavailable) {
+          throw new ApiProblem(409, "packaging_structure_source_unavailable", error.message);
+        }
         const status = Number((error as { status?: number }).status);
         if (status === 400 || status === 409) {
           throw new ApiProblem(
@@ -1152,7 +1177,7 @@ app.post(
           );
         }
         console.error("prepare packaging structure input failed", {
-          problem: "已登录账号已提交候选结构层，但源稿绑定清单没有安全写成",
+          problem: "打样结构重试的源稿绑定清单写入失败",
           cause: safeLogCause(error),
           fix: "保留待选择状态，检查任务目录后原位重试",
         });

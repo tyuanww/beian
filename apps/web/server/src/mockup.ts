@@ -94,8 +94,10 @@ export type MockupJob = {
   structure_source_sha256?: string;
   /** 服务端保留首次盘点结果，便于失败后重选；公开响应会去掉源稿哈希。 */
   structure_input_candidates?: StructureInputCandidates;
-  /** 仅保存当前候选 ID，不接受图层名或客户端自造语义。 */
+  /** 保存已选候选 ID。空数组表示已提交原稿重扫，缺省表示从未选层。 */
   structure_input_selection_ids?: string[];
+  /** 提交结构输入时的识别轮次，用于复用同一轮的在途请求。 */
+  structure_input_retry_started_at?: string | null;
   /** 首次选层前的原稿预览；重跑会隐藏所选结构线，不能覆盖这份核对依据。 */
   structure_input_preview_path?: string;
   /** 补印刷面审计：谁切的、何时。不参与权限。 */
@@ -248,6 +250,11 @@ export type StructureConfirmationDecision = { anchor: StructureAnchorDecision };
 const BOX_NET_PROPOSAL_SCHEMA = "box-net-proposal/3";
 const POUCH_NET_PROPOSAL_SCHEMA = "pouch-net-proposal/1";
 const STRUCTURE_INPUT_CANDIDATES_SCHEMA = "packaging-structure-input-candidates/2";
+const recoveryCodeList: unknown = JSON.parse(readFileSync(join(PACKAGING, "structure_v2", "source_recovery_codes.json"), "utf8"));
+if (!Array.isArray(recoveryCodeList) || !recoveryCodeList.every((code) => typeof code === "string")) {
+  throw new Error("打样原稿重扫错误码清单无效");
+}
+const structureSourceRecoveryCodes = new Set(recoveryCodeList);
 const STRUCTURE_INPUT_PREVIEW_SCHEMA = "illustrator-layer-preview/1";
 const MAX_STRUCTURE_INPUT_CANDIDATES = 128;
 const MAX_STRUCTURE_INPUT_SELECTIONS = 16;
@@ -759,17 +766,23 @@ function canonicalSourceHash(value: unknown): string | null {
   return typeof value === "string" && /^[0-9a-f]{64}$/.test(value) ? value : null;
 }
 
-function currentStructureSourceHash(job: MockupJob, resolution: StructureResolution | undefined): string | undefined {
-  const expected = canonicalSourceHash(job.structure_source_sha256);
-  if (!expected || resolution?.structure?.source?.sha256 !== expected) return undefined;
+function structureSourceFileMatches(job: MockupJob, expected: string): boolean {
   const source = mockupContainedRegularPath(job.id, job.source_path);
-  if (!source) return undefined;
+  if (!source) return false;
   try {
     const root = realpathSync(mockupJobDir(job.id));
-    return sha256RegularFile(source, root, UNFOLDED_BINARY_MAX_BYTES) === expected ? expected : undefined;
+    return sha256RegularFile(source, root, UNFOLDED_BINARY_MAX_BYTES) === expected;
   } catch {
-    return undefined;
+    return false;
   }
+}
+
+function currentStructureSourceHash(job: MockupJob, resolution: StructureResolution | undefined): string | undefined {
+  const expected = canonicalSourceHash(job.structure_source_sha256);
+  if (expected && resolution?.structure?.source?.sha256 === expected && structureSourceFileMatches(job, expected)) {
+    return expected;
+  }
+  return undefined;
 }
 
 export function awaitingFlatPouchFront(job: MockupJob): boolean {
@@ -1086,81 +1099,137 @@ function publicStructureInput(job: MockupJob, resolution: StructureResolution | 
   schema: "packaging-structure-input-candidates/2";
   proposal_layers: StructureInputLayerCandidate[];
   selected_ids: string[];
+  source_scan?: StructureSourceScan["state"];
   truncated: boolean;
   image_url?: string;
   preview_plates?: StructureInputPreviewPlate[];
   preview?: StructureInputPreview;
 } | undefined {
   if (job.structure_status !== "review_required") return undefined;
+  const sourceScan = structureSourceScan(job, resolution)?.state;
   const candidates = loadStructureInputCandidates(job, resolution, true);
-  if (!candidates) return undefined;
-  const candidateIds = new Set(candidates.proposal_layers.map((candidate) => candidate.id));
-  const selected = new Set(
-    Array.isArray(job.structure_input_selection_ids)
-      ? job.structure_input_selection_ids.filter((id) => candidateIds.has(id))
-      : [],
-  );
+  if (!candidates && !sourceScan) return undefined;
+  const layers = candidates?.proposal_layers ?? [];
+  const selected = new Set(Array.isArray(job.structure_input_selection_ids) ? job.structure_input_selection_ids : []);
   const preview = job.structure_input_preview_path || job.structure_artwork_preview_path;
   return {
     schema: STRUCTURE_INPUT_CANDIDATES_SCHEMA,
-    proposal_layers: candidates.proposal_layers,
-    selected_ids: candidates.proposal_layers
-      .map((candidate) => candidate.id)
-      .filter((id) => selected.has(id)),
-    truncated: candidates.truncated,
-    ...(candidates.preview_plates?.length ? { preview_plates: candidates.preview_plates } : {}),
-    ...(candidates.preview ? { preview: candidates.preview } : {}),
+    proposal_layers: layers,
+    selected_ids: layers.filter(({ id }) => selected.has(id)).map(({ id }) => id),
+    ...(sourceScan ? { source_scan: sourceScan } : {}),
+    truncated: candidates?.truncated ?? false,
+    ...(candidates?.preview_plates?.length ? { preview_plates: candidates.preview_plates } : {}),
+    ...(candidates?.preview ? { preview: candidates.preview } : {}),
     ...(preview && existsSync(preview) && underJobDir(job.id, preview)
       ? { image_url: `/api/mockups/${job.id}/structure-input-preview` }
       : {}),
   };
 }
 
+export function isStructureInputCandidateIds(value: unknown): value is string[] {
+  return Array.isArray(value)
+    && value.length >= 1
+    && value.length <= MAX_STRUCTURE_INPUT_SELECTIONS
+    && value.every((id) => typeof id === "string" && /^proposal-layer-[0-9a-f]{16}$/.test(id))
+    && new Set(value).size === value.length;
+}
+
 export function prepareStructureInputSelection(
   job: MockupJob,
   candidateIds: unknown,
-  retryCurrent = false,
+  retryStartedAt?: string | null,
 ): { job: MockupJob; changed: boolean } {
-  if (job.flat_pouch_faces || job.structure_status !== "review_required" || job.job_status !== "waiting_input") {
-    throw Object.assign(new Error("这单当前没有待选择的包装结构层"), { status: 409 });
-  }
-  if (
-    !Array.isArray(candidateIds)
-    || candidateIds.length < 1
-    || candidateIds.length > MAX_STRUCTURE_INPUT_SELECTIONS
-    || candidateIds.some((id) => typeof id !== "string" || !/^proposal-layer-[0-9a-f]{16}$/.test(id))
-    || new Set(candidateIds).size !== candidateIds.length
-  ) {
+  assertWaitingForStructureInput(job);
+  if (!isStructureInputCandidateIds(candidateIds)) {
     throw Object.assign(new Error("请选择 1–16 个当前稿件列出的结构图层"), { status: 400 });
   }
   const candidates = loadStructureInputCandidates(job, readStructureResolution(job));
   if (!candidates) {
     throw Object.assign(new Error("结构层候选已失效，请刷新或重新识别"), { status: 409 });
   }
-  const requested = new Set(candidateIds as string[]);
+  const requested = new Set(candidateIds);
   const selected = candidates.proposal_layers.filter((candidate) => requested.has(candidate.id));
   if (selected.length !== requested.size || selected.some(({ name }) => /印刷|激凹|击凹|击凸|哑油|垫白|丝印|注塑|漏银|烫/.test(name))) {
     throw Object.assign(new Error("结构层候选已变化，请刷新后重新选择"), { status: 400 });
   }
   const normalizedIds = selected.map((candidate) => candidate.id);
   if (
-    !retryCurrent
+    retryStartedAt === undefined
     && Array.isArray(job.structure_input_selection_ids)
     && job.structure_input_selection_ids.length === normalizedIds.length
     && job.structure_input_selection_ids.every((id, index) => id === normalizedIds[index])
   ) {
     return { job, changed: false };
   }
+  if (!structureSourceFileMatches(job, candidates.source_sha256)) {
+    throw new StructureInputSourceUnavailable();
+  }
+  return { job: queueStructureInput(job, { mode: "layers", candidates, selected, retryStartedAt }), changed: true };
+}
+
+export class StructureInputSourceUnavailable extends Error {
+  constructor() {
+    super("原稿已缺失或变化，请重新上传。");
+  }
+}
+
+export function prepareStructureSourceRescan(
+  job: MockupJob,
+  retryStartedAt: string | null,
+): { job: MockupJob; changed: true } {
+  const scan = structureSourceScan(job, readStructureResolution(job));
+  if (scan?.state === "unavailable") throw new StructureInputSourceUnavailable();
+  if (scan?.state !== "available") {
+    throw Object.assign(new Error("结构识别结果已变化，请刷新后重试"), { status: 409 });
+  }
+  return { job: queueStructureInput(job, { mode: "source", sourceHash: scan.sourceHash, retryStartedAt }), changed: true };
+}
+
+type StructureSourceScan =
+  | { state: "available"; sourceHash: string }
+  | { state: "attempted" | "unavailable" };
+
+function structureSourceScan(job: MockupJob, resolution: StructureResolution | undefined): StructureSourceScan | undefined {
+  if (!waitingForStructureInput(job) || resolution?.topology?.net_proposals?.length || resolution?.status === "ready" || resolution?.flat_pouch) {
+    return undefined;
+  }
+  const selected = job.structure_input_selection_ids;
+  const sourceHash = canonicalSourceHash(job.structure_source_sha256);
+  if (Array.isArray(selected) && selected.length === 0) {
+    if (!mockupContainedRegularPath(job.id, job.source_path) || (sourceHash && !structureSourceFileMatches(job, sourceHash))) {
+      return { state: "unavailable" };
+    }
+    return { state: "attempted" };
+  }
+  if (!sourceHash || resolution?.structure?.source?.sha256 !== sourceHash) return undefined;
+  if (!job.structure_code || !structureSourceRecoveryCodes.has(job.structure_code) || !isStructureInputCandidateIds(selected)) {
+    return undefined;
+  }
+  if (!structureSourceFileMatches(job, sourceHash)) return { state: "unavailable" };
+  return { state: "available", sourceHash };
+}
+
+function waitingForStructureInput(job: MockupJob): boolean {
+  return !job.flat_pouch_faces && job.structure_status === "review_required" && job.job_status === "waiting_input";
+}
+
+function assertWaitingForStructureInput(job: MockupJob): void {
+  if (!waitingForStructureInput(job)) {
+    throw Object.assign(new Error("这单当前没有待选择的包装结构层"), { status: 409 });
+  }
+}
+
+type StructureInputSelection =
+  | { mode: "layers"; candidates: StructureInputCandidates; selected: StructureInputLayerCandidate[]; retryStartedAt?: string | null }
+  | { mode: "source"; sourceHash: string; retryStartedAt: string | null };
+
+function queueStructureInput(job: MockupJob, input: StructureInputSelection): MockupJob {
   const source = job.source_path;
   const manifestPath = job.manifest_path;
-  if (
-    !source
-    || !existsSync(source)
-    || !underJobDir(job.id, source)
-    || !manifestPath
-    || !existsSync(manifestPath)
-    || !underJobDir(job.id, manifestPath)
-  ) {
+  if (!source || !mockupContainedRegularPath(job.id, source)) {
+    throw new StructureInputSourceUnavailable();
+  }
+  if (!manifestPath || !existsSync(manifestPath) || !underJobDir(job.id, manifestPath)) {
     throw Object.assign(new Error("打样任务文件已变化，请重新上传"), { status: 409 });
   }
   let manifest: { products?: Array<Record<string, unknown>> };
@@ -1176,17 +1245,23 @@ export function prepareStructureInputSelection(
   if (typeof product.source_ai !== "string" || resolve(product.source_ai) !== resolve(source)) {
     throw Object.assign(new Error("打样源稿已变化，请重新上传"), { status: 409 });
   }
-  const nextProduct: Record<string, unknown> = {
-    ...product,
-    structure_engine: "v2",
-    proposal_layers: selected.map((candidate) => candidate.name),
-    proposal_source_sha256: candidates.source_sha256,
-  };
+  const nextProduct: Record<string, unknown> = { ...product, structure_engine: "v2" };
   delete nextProduct.structure_sidecar;
   delete nextProduct.artwork_pdf;
+  if (input.mode === "source") {
+    delete nextProduct.proposal_layers;
+    delete nextProduct.proposal_source_sha256;
+    nextProduct.structure_source_rescan_sha256 = input.sourceHash;
+  } else {
+    delete nextProduct.structure_source_rescan_sha256;
+    nextProduct.proposal_layers = input.selected.map((candidate) => candidate.name);
+    nextProduct.proposal_source_sha256 = input.candidates.source_sha256;
+  }
   manifest.products[0] = nextProduct;
+  const sourceHash = input.mode === "source" ? input.sourceHash : input.candidates.source_sha256;
+  const selectionIds = input.mode === "source" ? [] : input.selected.map((candidate) => candidate.id);
   const selectionId = createHash("sha256")
-    .update(`${candidates.source_sha256}\0${normalizedIds.join("\0")}`)
+    .update(`${sourceHash}\0${selectionIds.join("\0")}`)
     .digest("hex")
     .slice(0, 16);
   const selectedManifest = join(mockupRoot(), job.id, `structure-input-${selectionId}.json`);
@@ -1194,23 +1269,33 @@ export function prepareStructureInputSelection(
 
   const nextJob: MockupJob = {
     ...job,
-    structure_input_candidates: candidates,
-    structure_input_selection_ids: normalizedIds,
+    structure_input_selection_ids: selectionIds,
     manifest_path: selectedManifest,
     structure_status: "analyzing",
     status: "queued",
     job_status: "queued",
     reclaim_count: 0,
   };
-  if (
-    !job.structure_input_preview_path
-    && job.structure_artwork_preview_path
-    && existsSync(job.structure_artwork_preview_path)
-    && underJobDir(job.id, job.structure_artwork_preview_path)
-  ) {
-    const inputPreview = join(mockupRoot(), job.id, "structure-input-preview.png");
-    copyFileSync(job.structure_artwork_preview_path, inputPreview);
-    nextJob.structure_input_preview_path = inputPreview;
+  if (input.retryStartedAt === undefined) {
+    delete nextJob.structure_input_retry_started_at;
+  } else {
+    nextJob.structure_input_retry_started_at = input.retryStartedAt;
+  }
+  if (input.mode === "source") {
+    delete nextJob.structure_input_candidates;
+    delete nextJob.structure_input_preview_path;
+  } else {
+    nextJob.structure_input_candidates = input.candidates;
+    if (
+      !job.structure_input_preview_path
+      && job.structure_artwork_preview_path
+      && existsSync(job.structure_artwork_preview_path)
+      && underJobDir(job.id, job.structure_artwork_preview_path)
+    ) {
+      const inputPreview = join(mockupRoot(), job.id, "structure-input-preview.png");
+      copyFileSync(job.structure_artwork_preview_path, inputPreview);
+      nextJob.structure_input_preview_path = inputPreview;
+    }
   }
   delete nextJob.structure_code;
   delete nextJob.structure_message;
@@ -1225,7 +1310,7 @@ export function prepareStructureInputSelection(
   delete nextJob.error;
   delete nextJob.job_finished_at;
   saveMockup(nextJob);
-  return { job: nextJob, changed: true };
+  return nextJob;
 }
 
 function finiteNumbers(value: unknown, count: number): number[] | null {
@@ -1627,12 +1712,14 @@ export function acceptStructureConfirmation(job: MockupJob, approvedSidecar: str
   if (!Array.isArray(manifest.products) || manifest.products.length !== 1) {
     throw Object.assign(new Error("打样任务清单已变化，请重新识别"), { status: 409 });
   }
-  manifest.products[0] = {
+  const confirmedProduct: Record<string, unknown> = {
     ...manifest.products[0],
     structure_engine: "v2",
     structure_sidecar: approvedSidecar,
     artwork_pdf: artwork,
   };
+  delete confirmedProduct.structure_source_rescan_sha256;
+  manifest.products[0] = confirmedProduct;
   const confirmedManifest = join(mockupRoot(), job.id, "confirmed_manifest.json");
   replaceFile(confirmedManifest, JSON.stringify(manifest, null, 2));
   job.manifest_path = confirmedManifest;
@@ -2192,6 +2279,7 @@ export function resetMockupForRetry(job: MockupJob): MockupJob {
   job.job_stage_label = undefined;
   job.job_eta_s = undefined;
   delete job.job_started_at;
+  delete job.structure_input_retry_started_at;
   delete job.job_finished_at;
   delete job.job_pid;
   delete job.notify_job_id;

@@ -800,10 +800,14 @@ export const api = {
     invalidateGetCache();
     return request<MockupJob>(`/api/mockups/${id}`);
   },
-  selectMockupStructureInput: (id: string, candidateIds: string[], retryStartedAt?: string | null) =>
+  submitMockupStructureInput: (
+    id: string,
+    input: { candidate_ids: string[]; retry_started_at: string | null }
+      | { mode: "source"; retry_started_at: string | null },
+  ) =>
     request<MockupJob>(`/api/mockups/${id}/structure/input`, {
       method: "POST",
-      body: JSON.stringify({ candidate_ids: candidateIds, retry_started_at: retryStartedAt }),
+      body: JSON.stringify(input),
     }),
   confirmMockupStructure: (
     id: string,
@@ -940,6 +944,7 @@ export type MockupJob = {
       stroke_only_path_count: number;
     }>;
     selected_ids: string[];
+    source_scan?: "available" | "attempted" | "unavailable";
     truncated: boolean;
     image_url?: string;
     preview_plates?: Array<{ id: string; name: string }>;

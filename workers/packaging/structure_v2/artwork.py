@@ -327,6 +327,38 @@ def _artboard_page(document):
     return page
 
 
+def validate_proposal_artwork(
+    artwork_pdf: Path,
+    page_size_mm: list[float] | None,
+    face_points_mm: list[list[list[float]]],
+) -> None:
+    import pymupdf
+
+    _require_regular_file(artwork_pdf, code="artwork_source_invalid")
+    try:
+        with pymupdf.open(str(artwork_pdf)) as document:
+            if not document.is_pdf or document.is_repaired:
+                raise ArtworkMappingError("artwork_page_invalid", "备用印刷 PDF 不完整")
+            page = _artboard_page(document)
+            width = float(page.mediabox.width) * PT_TO_MM
+            height = float(page.mediabox.height) * PT_TO_MM
+    except (RuntimeError, ValueError) as error:
+        raise ArtworkMappingError("artwork_page_invalid", "无法读取备用印刷 PDF") from error
+    tolerance = 0.2
+    if (
+        not (math.isfinite(width) and math.isfinite(height) and width > 0 and height > 0)
+        or page_size_mm is None
+        or abs(width - page_size_mm[0]) > tolerance
+        or abs(height - page_size_mm[1]) > tolerance
+        or any(
+            not (-tolerance <= x <= width + tolerance and -tolerance <= y <= height + tolerance)
+            for face in face_points_mm
+            for x, y in face
+        )
+    ):
+        raise ArtworkMappingError("artwork_transform_invalid", "备用结构与印刷 PDF 画板不匹配")
+
+
 def render_flat_pouch_faces(
     artwork_pdf: Path,
     faces: tuple[FlatFace, ...],

@@ -22,6 +22,9 @@ const {
   ILLUSTRATOR_AGENT_SCRIPT_SHA256,
 } = await import("./illustratorAgent.js");
 
+const STRUCTURE_TEST_SOURCE = "%PDF-1.4\n";
+const STRUCTURE_TEST_SHA = createHash("sha256").update(STRUCTURE_TEST_SOURCE).digest("hex");
+
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const flatFront = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEUlEQVR4nGMwdgn9D8IMMAYAO7QHLXLeR4wAAAAASUVORK5CYII=", "base64");
 const flatBack = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEUlEQVR4nGMITSv/D8IMMAYAStgIxR2AMBwAAAAASUVORK5CYII=", "base64");
@@ -196,19 +199,23 @@ function seedStructurePreviewJob(id: string, owner: string) {
   });
 }
 
-function seedStructureInputJob(id: string, owner: string, names = ["结构线", "折线"]) {
+function seedStructureInputJob(
+  id: string,
+  owner: string,
+  names = ["结构线", "折线"],
+  sourceHash = STRUCTURE_TEST_SHA,
+) {
   const dir = join(DATA_DIR, "mockups", id);
   mkdirSync(dir, { recursive: true });
   const source = join(dir, "source.ai");
   const resolution = join(dir, "structure_resolution.json");
   const manifest = join(dir, "manifest.json");
   const artworkPreview = join(dir, "structure_preview.png");
-  const sourceHash = "7".repeat(64);
   const candidateIds = names.map((name) => `proposal-layer-${createHash("sha256")
     .update(`${sourceHash}\0${name}`)
     .digest("hex")
     .slice(0, 16)}`);
-  writeFileSync(source, "%PDF-1.4\n");
+  writeFileSync(source, STRUCTURE_TEST_SOURCE);
   writeFileSync(artworkPreview, PNG_MAGIC);
   writeFileSync(resolution, JSON.stringify({
     structure: { source: { sha256: sourceHash } },
@@ -662,7 +669,7 @@ describe("mockup structure input http", () => {
     const path = join(dir, "structure_resolution.json");
     const resolution = JSON.parse(readFileSync(path, "utf8"));
     const name = "哑油";
-    const plateId = `preview-plate-${createHash("sha256").update(`${"7".repeat(64)}\0${name}`).digest("hex").slice(0, 16)}`;
+    const plateId = `preview-plate-${createHash("sha256").update(`${STRUCTURE_TEST_SHA}\0${name}`).digest("hex").slice(0, 16)}`;
     const plate = { id: plateId, name };
     resolution.input_candidates.preview_plates = [plate];
     resolution.input_candidates.preview = {
@@ -802,7 +809,7 @@ describe("mockup structure input http", () => {
       const files = JSON.parse(readFileSync(join(dir, "job.json"), "utf8")) as { manifest_path?: string };
       const manifest = JSON.parse(readFileSync(files.manifest_path || "", "utf8"));
       assert.deepEqual(manifest.products[0].proposal_layers, ["结构线"]);
-      assert.equal(manifest.products[0].proposal_source_sha256, "7".repeat(64));
+      assert.equal(manifest.products[0].proposal_source_sha256, STRUCTURE_TEST_SHA);
 
       const responseLostRetry = await app.request(`/api/mockups/${id}/structure/input`, {
         method: "POST",
@@ -817,10 +824,10 @@ describe("mockup structure input http", () => {
     }
   });
 
-  it("rejects a same-layer replay after the next structure attempt returns to waiting input", async () => {
+  it("retries the visible subset of historical layers and rejects a replay after the next attempt", async () => {
     const { setJobsTestHooks, resetJobsTestHooks } = await import("./jobs.js");
     const id = "feed6000feed";
-    const { candidateId, candidateIds, dir } = seedStructureInputJob(id, "ou_structure_retry_owner", ["刀版", "表格"]);
+    const { candidateId, dir } = seedStructureInputJob(id, "ou_structure_retry_owner", ["刀版", "表格"]);
     const previous = readMockupFromDisk(id);
     assert.ok(previous);
     saveMockup({ ...previous, structure_input_selection_ids: [candidateId] });
@@ -837,7 +844,12 @@ describe("mockup structure input http", () => {
     assert.equal((await ordinary.json()).job_status, "waiting_input");
     assert.equal((await selection(reviewer.token, retry)).status, 403);
     assert.equal((await selection(admin.token, { ...retry, retry_started_at: "2026-11-24T09:00:00.000Z" })).status, 409);
-    assert.equal((await selection(admin.token, { ...retry, candidate_ids: candidateIds })).status, 409);
+    assert.equal((await selection(admin.token, { ...retry, candidate_ids: ["proposal-layer-9999999999999999"] })).status, 400);
+    saveMockup({ ...previous, structure_input_selection_ids: [candidateId, "proposal-layer-9999999999999999"] });
+    const detail = await app.request("/api/mockups/" + id, {
+      headers: { authorization: "Bearer " + admin.token },
+    });
+    assert.deepEqual((await detail.json()).structure_input.selected_ids, candidate_ids);
     assert.equal(readMockupFromDisk(id)?.job_status, "waiting_input");
 
     let releaseRun!: () => void;
@@ -856,7 +868,7 @@ describe("mockup structure input http", () => {
             structure_status: "review_required",
             code: "structure_box_net_missing",
             resolution_path: join(dir, "structure_resolution.json"),
-            details: { source_sha256: "7".repeat(64) },
+            details: { source_sha256: STRUCTURE_TEST_SHA },
           }),
         };
       },
@@ -891,6 +903,216 @@ describe("mockup structure input http", () => {
       resetJobsTestHooks();
     }
   });
+
+  it("rescans the bound original without old structure overrides and rejects stale replays", async () => {
+    const { enqueue, setJobsTestHooks, resetJobsTestHooks } = await import("./jobs.js");
+    const id = "feed7000feed";
+    const sourceBytes = "%PDF-1.4\n";
+    const sourceHash = createHash("sha256").update(sourceBytes).digest("hex");
+    const { candidateId, dir } = seedStructureInputJob(id, "ou_structure_source_owner", ["刀版"], sourceHash);
+    const previous = readMockupFromDisk(id);
+    assert.ok(previous?.source_path && previous.manifest_path && previous.structure_resolution_path);
+    const startedAt = "2026-11-24T09:00:00.000Z";
+    const oldManifest = JSON.parse(readFileSync(previous.manifest_path, "utf8"));
+    Object.assign(oldManifest.products[0], {
+      proposal_layers: ["刀版"],
+      proposal_source_sha256: sourceHash,
+      structure_sidecar: join(dir, "stale.structure.json"),
+      artwork_pdf: join(dir, "stale.pdf"),
+    });
+    writeFileSync(previous.manifest_path, JSON.stringify(oldManifest));
+    const admin = issueSessionForTest("管理员", "admin", "ou_structure_source_admin");
+    const reviewer = issueSessionForTest("审稿", "reviewer", "ou_structure_source_reviewer");
+    const submit = (payload: object, token = admin.token) => app.request(`/api/mockups/${id}/structure/input`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const rescan = { mode: "source", retry_started_at: startedAt };
+    const detail = async (token = admin.token) => (await app.request(`/api/mockups/${id}`, {
+      headers: { authorization: `Bearer ${token}` },
+    })).json();
+    const blockerId = "feed7000bee1";
+    const { dir: blockerDir } = seedStructureInputJob(blockerId, "ou_structure_source_owner");
+    const blocker = readMockupFromDisk(blockerId);
+    assert.ok(blocker);
+    const blockerGate = pendingWorkerStop();
+    const gate = pendingWorkerStop();
+    let starts = 0;
+    let submittedProduct: unknown;
+    setJobsTestHooks({
+      runStructure: async (manifest) => {
+        if (dirname(manifest) === blockerDir) return blockerGate.wait();
+        starts += 1;
+        submittedProduct = JSON.parse(readFileSync(manifest, "utf8")).products[0];
+        await gate.wait();
+        return {
+          code: 1, stdout: "", timedOut: false,
+          stderr: JSON.stringify({
+            kind: "structure_resolution",
+            structure_status: "review_required",
+            code: "structure_semantics_missing",
+            resolution_path: previous.structure_resolution_path,
+            details: { source_sha256: sourceHash },
+          }),
+        };
+      },
+    });
+    try {
+      const attempted = { ...previous, job_started_at: startedAt };
+      const selected = { ...attempted, structure_input_selection_ids: [candidateId] };
+      saveMockup(attempted);
+      assert.equal((await submit(rescan)).status, 409);
+      for (const code of ["structure_semantics_missing", "structure_box_net_missing", "structure_open_boundary"]) {
+        saveMockup({ ...selected, structure_code: code });
+        assert.equal((await detail()).structure_input.source_scan, "available", code);
+      }
+      assert.equal((await detail(reviewer.token)).structure_input, undefined);
+      const originalResolution = readFileSync(previous.structure_resolution_path, "utf8");
+      const boundResolution = { structure: { source: { sha256: sourceHash } } };
+      writeFileSync(previous.structure_resolution_path, JSON.stringify(boundResolution));
+      const withoutCandidates = (await detail()).structure_input;
+      assert.deepEqual(withoutCandidates.proposal_layers, []);
+      assert.equal(withoutCandidates.source_scan, "available");
+      writeFileSync(previous.structure_resolution_path, JSON.stringify({
+        ...boundResolution, topology: { net_proposals: [{ id: "box-net-0001" }] },
+      }));
+      assert.equal((await detail()).structure_input, undefined);
+      assert.equal((await submit(rescan)).status, 409);
+      writeFileSync(previous.structure_resolution_path, originalResolution);
+      for (const code of ["structure_limit_exceeded", "structure_face_mapping_incomplete", "illustrator_export_error"]) {
+        saveMockup({ ...selected, structure_code: code });
+        assert.equal((await detail()).structure_input.source_scan, undefined, code);
+        assert.equal((await submit(rescan)).status, 409, code);
+      }
+      saveMockup({ ...selected, structure_code: "structure_box_net_missing" });
+      writeFileSync(previous.source_path, "Changed artwork");
+      for (const missing of [false, true]) {
+        if (missing) rmSync(previous.source_path);
+        assert.equal((await detail()).structure_input.source_scan, "unavailable");
+        for (const input of [rescan, { candidate_ids: [candidateId], retry_started_at: startedAt }]) {
+          const unavailable = await submit(input);
+          assert.equal(unavailable.status, 409);
+          assert.equal((await unavailable.json()).code, "packaging_structure_source_unavailable");
+        }
+        assert.equal(readMockupFromDisk(id)?.job_status, "waiting_input");
+      }
+      writeFileSync(previous.source_path, sourceBytes);
+
+      saveMockup({ ...blocker, status: "queued", job_status: "queued", structure_status: "analyzing" });
+      enqueue({ kind: "mockup", id: blockerId });
+      const accepted = await submit(rescan);
+      assert.equal(accepted.status, 200);
+      const queued = await accepted.json();
+      assert.equal(queued.id, id);
+      assert.equal(queued.job_status, "queued");
+      assert.equal(queued.structure_status, "analyzing");
+      assert.equal(Object.hasOwn(queued, "structure_input_retry_started_at"), false);
+      const persisted = readMockupFromDisk(id);
+      assert.equal(persisted?.job_status, "queued");
+      assert.deepEqual(persisted?.structure_input_selection_ids, []);
+      const queuedDuplicate = await submit(rescan);
+      assert.equal(queuedDuplicate.status, 200);
+      assert.equal((await queuedDuplicate.json()).job_status, "queued");
+      assert.equal((await submit(rescan, reviewer.token)).status, 403);
+      assert.equal((await submit({ ...rescan, candidate_ids: [candidateId] })).status, 400);
+      assert.equal((await submit({ mode: "source" })).status, 400);
+      assert.equal((await submit({ ...rescan, retry_started_at: null })).status, 409);
+      assert.equal((await submit({ candidate_ids: [candidateId] })).status, 409);
+      assert.equal(starts, 0);
+
+      blockerGate.stop();
+      await waitMockup(blockerId);
+      const duplicate = await submit(rescan);
+      assert.equal(duplicate.status, 200);
+      const running = await duplicate.json();
+      assert.equal(running.job_status, "running");
+      assert.equal(running.job_started_at, readMockupFromDisk(id)?.job_started_at);
+      assert.deepEqual(submittedProduct, {
+        code: id.slice(0, 8), source_ai: previous.source_path, structure_engine: "v2",
+        structure_source_rescan_sha256: sourceHash,
+      });
+      assert.equal(starts, 1);
+
+      gate.stop();
+      const held = await waitMockup(id, true);
+      const viewed = await detail();
+      assert.equal(viewed.structure_input.source_scan, "attempted");
+      assert.deepEqual(viewed.structure_input.selected_ids, []);
+      assert.equal(Object.hasOwn(viewed, "structure_input_retry_started_at"), false);
+      assert.equal((await submit(rescan)).status, 409);
+      assert.equal((await submit({ ...rescan, retry_started_at: held.job_started_at })).status, 409);
+      assert.equal(starts, 1);
+    } finally {
+      blockerGate.stop();
+      gate.stop();
+      const blockerStatus = readMockupFromDisk(blockerId)?.job_status;
+      if (blockerStatus === "running" || blockerStatus === "queued") await waitMockup(blockerId);
+      await waitMockup(id, true);
+      resetJobsTestHooks();
+    }
+  });
+
+  for (const autoConfirm of [true, false]) {
+    const label = autoConfirm ? "automatic confirmation" : "prepared output";
+    it("retires structure input replays when " + label + " reaches Blender", async () => {
+      const { setJobsTestHooks, resetJobsTestHooks } = await import("./jobs.js");
+      const id = autoConfirm ? "feed7000bee2" : "feed7000bee3";
+      const { candidateId, dir } = seedStructureInputJob(id, "ou_structure_rescan_owner", ["刀版"]);
+      const previous = readMockupFromDisk(id);
+      assert.ok(previous);
+      saveMockup({ ...previous, structure_input_selection_ids: [candidateId] });
+      const admin = issueSessionForTest("管理员", "admin", "ou_structure_rescan_admin");
+      const submit = () => app.request("/api/mockups/" + id + "/structure/input", {
+        method: "POST",
+        headers: { authorization: "Bearer " + admin.token, "content-type": "application/json" },
+        body: JSON.stringify({ mode: "source", retry_started_at: null }),
+      });
+      const pack = pendingWorkerStop();
+      setJobsTestHooks({
+        runStructure: async (manifest) => {
+          if (!autoConfirm) {
+            const next = join(dir, "prepared_manifest.json");
+            writeFileSync(next, readFileSync(manifest));
+            return { code: 0, timedOut: false, stderr: "", stdout: JSON.stringify({ prepared_manifest: next }) };
+          }
+          const resolution = join(dir, "structure_resolution.json");
+          const artwork = join(dir, "artwork.pdf");
+          writeFileSync(resolution, JSON.stringify(uniqueNetResolution(STRUCTURE_TEST_SHA)));
+          writeFileSync(artwork, "%PDF-1.4");
+          return {
+            code: 3, timedOut: false, stdout: "",
+            stderr: JSON.stringify({
+              kind: "structure_resolution", structure_status: "review_required",
+              code: "structure_face_mapping_incomplete", resolution_path: resolution,
+              details: { artwork_pdf: artwork, source_sha256: STRUCTURE_TEST_SHA },
+            }),
+          };
+        },
+        confirmStructure: async ({ output }) => {
+          writeFileSync(output, "{}");
+          return { code: 0, timedOut: false, stderr: "", stdout: JSON.stringify({ ok: true, sidecar: output }) };
+        },
+        runPack: pack.wait,
+      });
+      try {
+        assert.equal((await submit()).status, 200);
+        for (let attempt = 0; attempt < 100 && readMockupFromDisk(id)?.job_stage !== "render_pdf"; attempt++) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 10));
+        }
+        assert.equal(readMockupFromDisk(id)?.structure_status, "ready");
+        assert.equal(readMockupFromDisk(id)?.job_stage, "render_pdf");
+        const stale = await submit();
+        assert.equal(stale.status, 409);
+        assert.equal((await stale.json()).code, "packaging_structure_selection_stale");
+      } finally {
+        pack.stop();
+        const latest = readMockupFromDisk(id);
+        if (latest?.job_status === "running" || latest?.job_status === "queued") await waitMockup(id);
+        resetJobsTestHooks();
+      }
+    });
+  }
 
   it("rechecks the current job after a slow request body instead of applying a stale selection", async () => {
     const { setJobsTestHooks, resetJobsTestHooks } = await import("./jobs.js");

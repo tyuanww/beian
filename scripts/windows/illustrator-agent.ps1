@@ -1066,6 +1066,25 @@ function Get-SourceSha256([string]$Path) {
   return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant()
 }
 
+function New-SourceRescanSnapshot([string]$OriginalPath, [string]$ExpectedSha256, [string]$Snapshot) {
+  if ($ExpectedSha256 -cnotmatch "^[0-9a-f]{64}$") {
+    Throw-AgentFailure "illustrator_agent_invalid_request" "source rescan requires a SHA-256 digest"
+  }
+  try {
+    [System.IO.File]::Copy($OriginalPath, $Snapshot)
+  } catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] {
+    Throw-AgentFailure "packaging_structure_selection_stale" "Illustrator source no longer exists"
+  }
+  if ((Get-SourceSha256 $Snapshot) -cne $ExpectedSha256) {
+    Throw-AgentFailure "packaging_structure_selection_stale" "Illustrator source no longer matches the rescan SHA-256"
+  }
+}
+
+function Remove-SourceRescanSnapshot([string]$Snapshot, [string]$Directory) {
+  if ($Snapshot) { Remove-Item -LiteralPath $Snapshot -Force -ErrorAction SilentlyContinue }
+  if ($Directory) { Remove-Item -LiteralPath $Directory -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
 # Deletes only this job's outputs, and only when they live in the job's own
 # directory (the .native-* attempt dir or the semantic export dir).
 function Remove-JobPartialOutputs([object]$Config, [string]$JobDirectory) {
@@ -1147,16 +1166,46 @@ function Invoke-RunRequest([object]$Request, [DateTime]$Deadline) {
   $probe = Ensure-Illustrator $executable $Deadline $CleanupReserveMs
   Assert-NoOpenDocuments $probe
   $exporterName = if ($exporter -eq "structure") { "export_structure.jsx" } else { "export_ai.jsx" }
-  $runtimePath = Bind-RuntimeJsx (Join-Path $ExporterRoot $exporterName) $configPath
   $sourcePath = [string](Get-JsonProperty $config "source_ai" $true)
   $attemptId = [string](Get-JsonProperty $config "attempt_id" $true)
   $resultPath = [string](Get-JsonProperty $config "result_json" $true)
   $progressPath = Get-JobProgressPath $config
-  $hashBefore = Get-SourceSha256 $sourcePath
   $identity = Select-JobIllustratorIdentity @($probe.processes)
+  $originalSourcePath = $sourcePath
+  $snapshotPath = $null
+  $snapshotDirectory = $null
+  try {
+    if ((Get-JsonProperty $config "source_rescan") -eq $true) {
+      if ($exporter -ne "structure" -or $unfolded -or (Get-JsonProperty $config "document_already_open") -eq $true) {
+        Throw-AgentFailure "illustrator_agent_invalid_request" "source rescan requires an unopened structure document"
+      }
+      $sourcePath = Resolve-DataPath $sourcePath
+      $snapshotName = "illustrator-source-" + [Guid]::NewGuid().ToString("N")
+      # Keep the copy beside the original so Illustrator resolves relative links from the same directory.
+      $snapshotPath = Join-Path (Split-Path -Parent $sourcePath) ($snapshotName + [System.IO.Path]::GetExtension($sourcePath))
+      $snapshotDirectory = Join-Path (Split-Path -Parent $configPath) $snapshotName
+      [void](New-Item -ItemType Directory -Path $snapshotDirectory)
+      $hashBefore = [string](Get-JsonProperty $config "source_sha256" $true)
+      New-SourceRescanSnapshot $sourcePath $hashBefore $snapshotPath
+      $sourcePath = $snapshotPath
+      Add-Member -InputObject $config -NotePropertyName "open_source_ai" -NotePropertyValue $sourcePath -Force
+      $configPath = Join-Path $snapshotDirectory "illustrator_input.json"
+      Write-Utf8File $configPath ($config | ConvertTo-Json -Depth 10 -Compress)
+    } else {
+      $hashBefore = Get-SourceSha256 $sourcePath
+    }
+    $runtimePath = Bind-RuntimeJsx (Join-Path $ExporterRoot $exporterName) $configPath
+  } catch {
+    Remove-SourceRescanSnapshot $snapshotPath $snapshotDirectory
+    throw
+  }
   $run = Invoke-JobCscript $runtimePath $config $Deadline $executable $identity
   if ($run.SaveStalled) {
-    Complete-SaveWatchdog $config $run $executable $sourcePath $hashBefore (Split-Path -Parent $progressPath)
+    try {
+      Complete-SaveWatchdog $config $run $executable $originalSourcePath $hashBefore (Split-Path -Parent $progressPath)
+    } finally {
+      Remove-SourceRescanSnapshot $snapshotPath $snapshotDirectory
+    }
   }
   $jobResult = Read-JobSidecar $resultPath $attemptId
   $progress = Read-JobSidecar $progressPath $attemptId
@@ -1183,6 +1232,7 @@ function Invoke-RunRequest([object]$Request, [DateTime]$Deadline) {
         Stop-MatchingIllustrator $executable $Deadline
         $restarted = Ensure-Illustrator $executable $Deadline 0
         if ([int]$restarted.document_count -eq 0) {
+          Remove-SourceRescanSnapshot $snapshotPath $snapshotDirectory
           if ($thisAttemptSucceeded) {
             return [ordered]@{
               illustrator_version = [string]$probe.illustrator_version
@@ -1198,6 +1248,7 @@ function Invoke-RunRequest([object]$Request, [DateTime]$Deadline) {
       }
       throw
     }
+    Remove-SourceRescanSnapshot $snapshotPath $snapshotDirectory
     Throw-AgentFailure "illustrator_timeout" "Illustrator JSX execution timed out"
   }
   if ($run.ExitCode -ne 0 -and -not $thisAttemptSucceeded) {
@@ -1208,6 +1259,7 @@ function Invoke-RunRequest([object]$Request, [DateTime]$Deadline) {
       }
     }
     Restore-OwnedDocumentState $sourcePath $Deadline "illustrator_bridge_failed" | Out-Null
+    Remove-SourceRescanSnapshot $snapshotPath $snapshotDirectory
     Throw-AgentFailure "illustrator_bridge_failed" "Illustrator JSX execution failed" @{
       exit_code = [int]$run.ExitCode
       diagnostic = ($run.Stderr + " " + $run.Stdout).Trim()
@@ -1226,6 +1278,7 @@ function Invoke-RunRequest([object]$Request, [DateTime]$Deadline) {
       throw
     }
     Restore-OwnedDocumentState $sourcePath $Deadline "illustrator_agent_protocol_error" | Out-Null
+    Remove-SourceRescanSnapshot $snapshotPath $snapshotDirectory
     throw $original
   }
   if ([int]$after.document_count -ne 0) {
@@ -1245,6 +1298,7 @@ function Invoke-RunRequest([object]$Request, [DateTime]$Deadline) {
   $after["processes"] = @(Get-SessionIllustratorProcesses $executable)
   Assert-IllustratorProcessIdentity @($after.processes) $executable
   Assert-NoOpenDocuments $after
+  Remove-SourceRescanSnapshot $snapshotPath $snapshotDirectory
   return [ordered]@{
     illustrator_version = [string]$probe.illustrator_version
     warmup_elapsed_ms = [int]$probe.warmup_elapsed_ms

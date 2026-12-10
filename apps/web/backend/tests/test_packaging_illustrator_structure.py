@@ -184,7 +184,8 @@ def test_hono_packaging_timeout_matches_outer_ceiling():
     assert "illustrator_saving_artwork_pdf" in jobs
     assert "illustratorSlotBusy" in jobs
     pipeline_source = PIPELINE.read_text(encoding="utf-8")
-    assert pipeline_source.count('get("timeout_seconds", 1260)') == 2
+    assert "ILLUSTRATOR_TIMEOUT_SECONDS = 1260" in pipeline_source
+    assert pipeline_source.count('get("timeout_seconds", ILLUSTRATOR_TIMEOUT_SECONDS)') == 3
     assert 'get("timeout_seconds", 180)' not in pipeline_source
     assert 'get("timeout_seconds", 420)' not in pipeline_source
 
@@ -2128,7 +2129,17 @@ function run(variant) {
         print_layers: ["印刷"], mixed_print_pdf: "mixed.pdf", mixed_structure_json: "mixed.json",
     };
     if (variant === "legacy") delete config.mixed_structure_json;
-    if (variant === "explicit-layer") config.proposal_layers = ["刀版"];
+    if (variant.startsWith("rescan-")) {
+        config.source_rescan = true;
+        if (variant !== "rescan-primary" && variant !== "rescan-primary-empty") {
+            config.open_source_ai = "snapshot/source.ai";
+            config.mixed_dieline_only = true;
+            config.print_pdf = "mixed.pdf";
+            config.structure_json = "mixed.json";
+            delete config.full_pdf;
+        }
+    }
+    if (variant === "explicit-layer" || variant === "rescan-explicit-layer") config.proposal_layers = ["刀版"];
     if (variant === "explicit-assignment") config.semantic_assignments = {layers: {"其他": "cut"}};
 
     const document = {
@@ -2136,7 +2147,9 @@ function run(variant) {
         artboards: [{artboardRect: [0, 50, 50, 0]}],
         close() {},
         saveAs(file) {
-            if (file.path === "mixed.pdf" && variant === "save-failure") throw Error("save failed");
+            if (file.path === "mixed.pdf" && (variant === "save-failure" || variant === "rescan-save-failure")) {
+                throw Error("save failed");
+            }
             files[file.path] = document.pageItems
                 .filter(item => item.typename === "PathItem" && item.layer.visible && !item.hidden)
                 .map(item => item.id);
@@ -2163,7 +2176,16 @@ function run(variant) {
     const knife = layer("刀版");
     const craft = layer("激凹");
     const print = layer("印刷");
-    path(knife, "unused-knife", [[0, 0]]);
+    const dirtyKnife = (variant.startsWith("rescan-") && variant !== "rescan-primary-empty") || variant === "ordinary-dirty";
+    path(knife, "unused-knife", dirtyKnife ? [[0, 0], [2, 0]] : [[0, 0]]);
+    if (variant === "rescan-nested-knife" || variant === "rescan-unhideable-knife") {
+        const nested = {name: "刀版", typename: "Layer", parent: print, visible: true, pageItems: []};
+        print.layers = [nested];
+        const nestedKnife = path(nested, "nested-knife", [[12, 6], [18, 6]]);
+        if (variant === "rescan-unhideable-knife") {
+            Object.defineProperty(nestedKnife, "hidden", {get: () => false, set: () => {}});
+        }
+    }
     path(craft, "craft-plate", [[2, 0], [2, 3], [3, 3]], {filled: true, closed: true});
     const group = item(print, "dieline", {typename: "GroupItem", pageItems: []});
     const outline = path(group, "outline", [[0, 0], [30, 0], [30, 20], [0, 20]], {closed: true});
@@ -2180,17 +2202,20 @@ function run(variant) {
     if (variant === "duplicate-tab") path(print, "second-tab", tab, {closed: true});
     if (variant === "non-stroke-group") outline.filled = true;
     if (variant === "hidden-group") group.hidden = true;
-    if (variant === "ambiguous-group") {
+    if (variant === "ambiguous-group" || variant === "rescan-ambiguous-group") {
         const secondGroup = item(print, "second-group", {typename: "GroupItem", pageItems: []});
         path(secondGroup, "second-outline", [[0, 0], [30, 0], [30, 20], [0, 20]], {closed: true});
     }
-    if (variant === "explicit-empty-path") degenerate.note = "packaging:cut";
+    if (variant === "explicit-empty-path" || variant === "rescan-explicit-tag") degenerate.note = "packaging:cut";
     if (variant === "invalid-point") outline.pathPoints[0].anchor = [NaN, 0];
     if (variant === "inventory-limit") {
         document.pageItems = Array(5001).fill(outline);
     }
 
-    const app = {version: "test", open: () => document};
+    const app = {version: "test", open(file) {
+        if (file.path !== (config.open_source_ai || config.source_ai)) throw Error("unexpected source file opened");
+        return document;
+    }};
     vm.runInNewContext(script, {
         app, PIPELINE_CONFIG_PATH: "config.json", UserInteractionLevel: {}, SaveOptions: {},
         File: function (path) {
@@ -2218,6 +2243,8 @@ const variants = [
     "mixed", "legacy", "explicit-layer", "explicit-assignment", "explicit-empty-path",
     "partial-edge", "inside", "crossed-tab", "straddling-group", "duplicate-tab",
     "hidden-group", "non-stroke-group", "ambiguous-group", "invalid-point", "inventory-limit", "save-failure",
+    "ordinary-dirty", "rescan-primary", "rescan-primary-empty", "rescan-dirty", "rescan-nested-knife",
+    "rescan-unhideable-knife", "rescan-save-failure", "rescan-explicit-layer", "rescan-explicit-tag", "rescan-ambiguous-group",
 ];
 process.stdout.write(JSON.stringify(Object.fromEntries(variants.map(name => [name, run(name)]))));
 """
@@ -2242,8 +2269,23 @@ process.stdout.write(JSON.stringify(Object.fromEntries(variants.map(name => [nam
     assert all(edge["assignment"] == "crease" for edge in structure["edges"])
     assert mixed.pop("mixed.pdf") == ["degenerate", "ornament", "printing"]
     assert mixed == legacy
+    assert outputs["rescan-primary"] == outputs["ordinary-dirty"]
+    assert outputs["rescan-primary-empty"] == legacy
+    for variant, expected_edges in [("rescan-dirty", 1), ("rescan-nested-knife", 2)]:
+        rescanned = outputs.pop(variant)
+        result = rescanned["result.json"]
+        assert result["success"] and result["mixed_dieline_found"], variant
+        assert result["semantic_edge_count"] == expected_edges
+        assert result["source_ai"] == "source.ai"
+        assert rescanned["mixed.json"] == structure
+        assert rescanned["mixed.pdf"] == ["degenerate", "ornament", "printing"]
+        assert "full.pdf" not in rescanned
+        assert "structure.json" not in rescanned
+        assert "artwork.pdf" not in rescanned
     for variant, output in outputs.items():
         assert output["result.json"]["success"], variant
+        if variant.startswith("rescan-") and not variant.startswith("rescan-primary"):
+            assert output["result.json"]["mixed_dieline_found"] is False, variant
         assert "mixed_structure_json" not in output["result.json"], variant
         assert "mixed_print_pdf" not in output["result.json"], variant
         assert "mixed.json" not in output, variant
@@ -3462,6 +3504,9 @@ def test_windows_worker_records_agent_success_without_running_a_second_bridge(
                 "structure_json": str(structure_json),
                 "result_json": str(result_path),
                 "attempt_id": "attempt-success-1",
+                "source_rescan": True,
+                "mixed_structure_json": str(tmp_path / "mixed.json"),
+                "mixed_print_pdf": str(tmp_path / "mixed.pdf"),
             }
         ),
         encoding="utf-8",
@@ -3470,6 +3515,10 @@ def test_windows_worker_records_agent_success_without_running_a_second_bridge(
     def fake_request(command: str, **kwargs):
         assert command == "run"
         assert kwargs["exporter"] == "structure"
+        agent_config = json.loads(Path(kwargs["config_path"]).read_text(encoding="utf-8"))
+        assert agent_config["source_rescan"] is True
+        assert agent_config["mixed_structure_json"] == str(tmp_path / "mixed.json")
+        assert agent_config["mixed_print_pdf"] == str(tmp_path / "mixed.pdf")
         for path in (full_pdf, print_pdf, structure_json):
             path.write_bytes(b"output")
         result_path.write_text(

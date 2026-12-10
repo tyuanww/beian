@@ -41,7 +41,8 @@ function structureInputJob() {
   const resolution = join(root, "structure_resolution.json");
   const manifest = join(root, "manifest.json");
   const artworkPreview = join(root, "structure_preview.png");
-  const sourceHash = "c".repeat(64);
+  const sourceBytes = "%PDF-1.4\n";
+  const sourceHash = createHash("sha256").update(sourceBytes).digest("hex");
   const layers = [
     { name: "刀线", stroke_only_path_count: 24 },
     { name: " 折线 ", stroke_only_path_count: 12 },
@@ -49,7 +50,7 @@ function structureInputJob() {
     id: proposalLayerId(sourceHash, layer.name),
     ...layer,
   }));
-  writeFileSync(source, "%PDF-1.4\n");
+  writeFileSync(source, sourceBytes);
   writeFileSync(artworkPreview, "preview-before-selection");
   writeFileSync(resolution, JSON.stringify({
     structure: { source: { sha256: sourceHash } },

@@ -79,13 +79,14 @@ function uniqueFactoryKnifeLayer(candidates: StructureLayer[]) {
 
 export function defaultStructureLayerIds(input: StructureInput): string[] {
   if (input.selected_ids.length) return selectedStructureLayerIds(input, input.selected_ids);
+  if (input.source_scan) return [];
   const { candidates } = structureInputLayers(input);
   const cut = uniqueProposalLayerByName(candidates, "上刀线") || uniqueFactoryKnifeLayer(candidates);
   return cut ? [cut.id] : [];
 }
 
 export function shouldAutoSubmitStructureLayers(input: StructureInput): boolean {
-  if (input.selected_ids.length) return false;
+  if (input.selected_ids.length || input.source_scan) return false;
   const { candidates } = structureInputLayers(input);
   return Boolean(uniqueProposalLayerByName(candidates, "上刀线"))
     || (candidates.length === 1 && Boolean(uniqueFactoryKnifeLayer(candidates)));
@@ -106,16 +107,37 @@ export function structureStatusLabel(job: Pick<MockupJob, "structure_status" | "
   return null;
 }
 
+const SOURCE_SCAN_REASONS = new Map([
+  ["structure_semantics_missing", "未导出可用的刀线和折线。"],
+  ["structure_box_net_missing", "识别到了刀线或折线，仍未组成完整花盒。"],
+  ["structure_open_boundary", "未能形成闭合边界。"],
+]);
+const CHECK_SOURCE_ARTWORK = "请设计师核对 AI 原稿中的刀版、刀线和折线图层，整理后重新上传。";
+export const REUPLOAD_STRUCTURE_SOURCE = "原稿已缺失或变化，请重新上传。";
+
 export function structureIssueCopy(
-  job: Pick<MockupJob, "structure_code" | "structure_message">,
+  job: Pick<MockupJob, "structure_code" | "structure_message" | "structure_input">,
   view: { desk?: boolean } = {},
 ): string {
   const message = String(job.structure_message || "").trim();
   const desk = view.desk === true;
+  const input = job.structure_input;
+  const reason = job.structure_code && SOURCE_SCAN_REASONS.get(job.structure_code);
+  if (desk && input?.source_scan === "unavailable") return REUPLOAD_STRUCTURE_SOURCE;
+  if (desk && input?.source_scan === "available" && reason) return `所选图层${reason}`;
+  if (desk && input?.source_scan === "attempted" && reason) {
+    const next = structureInputLayers(input).candidates.length
+      ? "可勾选实际承载刀线、折线的图层，再重新识别结构。"
+      : CHECK_SOURCE_ARTWORK;
+    return `按原稿重新识别后，${reason}${next}`;
+  }
   if (job.structure_code === "structure_semantics_missing") {
-    return desk
-      ? "稿件里没有可自动识别的刀版。请勾选「刀版」或「刀线」后重新识别；表、标注、印刷不要当结构层。"
-      : "生成失败。稿件里没有可自动识别的刀版。";
+    if (!desk) return "未能从稿件识别出打样所需的刀线和折线。";
+    if (!input || !structureInputLayers(input).candidates.length) {
+      return `这次识别未能验证完整盒型。${CHECK_SOURCE_ARTWORK}`;
+    }
+    if (input.selected_ids.length) return "所选图层未导出可用的刀线和折线。";
+    return "未能自动识别结构。请勾选「刀版」或「刀线」后重新识别。";
   }
   if (job.structure_code === "structure_flattened_artwork") {
     return "这份稿已合并成一层。请上传保留刀线的源稿。";

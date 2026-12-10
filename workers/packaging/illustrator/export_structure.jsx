@@ -1596,41 +1596,41 @@ function buildMixedDielineProposal(input, structure, artboard) {
     return exportedItems;
 }
 
-function exportMixedDieline(documentRef, config, result, artboard) {
-    if (typeof config.mixed_structure_json !== "string" || !config.mixed_structure_json ||
-        typeof config.mixed_print_pdf !== "string" || !config.mixed_print_pdf) {
-        return;
+function exportMixedDieline(documentRef, config, result, artboard, semanticItems, structurePath, printPath) {
+    if (typeof structurePath !== "string" || !structurePath || typeof printPath !== "string" || !printPath) {
+        return false;
     }
     try {
         if (hasMixedExplicitSemantics(documentRef, config)) {
-            return;
+            return false;
         }
         var input = findMixedDielineInputs(documentRef, normalizedPrintLayerNames(config.print_layers));
         if (input === null) {
-            return;
+            return false;
         }
         var structure = createIllustratorStructure(config, result.page_size_points);
         var items = buildMixedDielineProposal(input, structure, artboard);
         if (items === null) {
-            return;
+            return false;
         }
         withConfiguredPrintLayers(documentRef, config.print_layers, function () {
-            withHiddenSemanticItems(items, function () {
-                for (var index = 0; index < items.length; index += 1) {
-                    if (!items[index].hidden) {
+            var hiddenItems = items.concat(semanticItemsOnVisibleLayers(semanticItems));
+            withHiddenSemanticItems(hiddenItems, function () {
+                for (var index = 0; index < hiddenItems.length; index += 1) {
+                    if (hiddenItems[index].hidden !== true) {
                         throw new Error("Cannot hide mixed dieline path");
                     }
                 }
                 writeJobProgress(config, "saving_artwork_pdf");
-                savePdf(documentRef, config.mixed_print_pdf);
+                savePdf(documentRef, printPath);
             });
         });
         writeJobProgress(config, "writing_result");
-        writeUtf8(config.mixed_structure_json, jsonStringify(structure));
-        result.mixed_structure_json = config.mixed_structure_json;
-        result.mixed_print_pdf = config.mixed_print_pdf;
+        writeUtf8(structurePath, jsonStringify(structure));
+        return true;
     } catch (error) {
         appendUtf8(config.debug_log, "Optional mixed dieline export skipped: " + error.message);
+        return false;
     }
 }
 
@@ -1770,7 +1770,7 @@ try {
         }
         documentRef = app.activeDocument;
     } else {
-        documentRef = app.open(new File(config.source_ai));
+        documentRef = app.open(new File(config.source_rescan === true && config.open_source_ai || config.source_ai));
     }
     hostState = applyUnattendedHost(documentRef);
     appendUtf8(
@@ -1969,6 +1969,15 @@ try {
     uniquePush(structure.validation.errors, "structure_face_mapping_incomplete");
 
     restoreUnattendedArtwork(documentRef, hostState);
+    if (config.mixed_dieline_only === true) {
+        result.mixed_dieline_found = !hasExplicitProposalLayers && explicitRecords.length === 0 &&
+            !hasFatalStructureError(structure.validation.errors) && !result.proposal_layer_candidates_truncated &&
+            proposalPreviewBudget.paths < MAX_PROPOSAL_PREVIEW_PATHS &&
+            exportMixedDieline(documentRef, config, result, artboard, semanticItems, config.structure_json, config.print_pdf);
+        result.success = true;
+        commitResult();
+        throw {unfoldedDone: true};
+    }
     writeJobProgress(config, "saving_full_pdf");
     appendUtf8(debugPath, "v2 02 saving full pdf");
     savePdf(documentRef, config.full_pdf);
@@ -1983,8 +1992,10 @@ try {
     writeJobProgress(config, "writing_result");
     writeUtf8(config.structure_json, jsonStringify(structure));
     result.semantic_errors = structure.validation.errors;
-    if (!hasExplicitProposalLayers && explicitRecords.length === 0 && result.semantic_edge_count === 0) {
-        exportMixedDieline(documentRef, config, result, artboard);
+    if (config.source_rescan !== true && !hasExplicitProposalLayers && explicitRecords.length === 0 && result.semantic_edge_count === 0 &&
+        exportMixedDieline(documentRef, config, result, artboard, semanticItems, config.mixed_structure_json, config.mixed_print_pdf)) {
+        result.mixed_structure_json = config.mixed_structure_json;
+        result.mixed_print_pdf = config.mixed_print_pdf;
     }
     exportDebossPlate(documentRef, config, result, artboard);
     result.success = true;

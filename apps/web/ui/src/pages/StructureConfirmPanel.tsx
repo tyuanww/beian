@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Alert, App, Button, Checkbox } from "antd";
-import { api, type MockupJob } from "../api";
+import { api, ApiError, type MockupJob } from "../api";
 import { FrontConfirmPanel } from "./FrontConfirmPanel";
 import type { ArtworkSize } from "./MockupArtworkViewport";
 import { MockupZoomableArtwork } from "./MockupZoomableArtwork";
@@ -8,6 +8,7 @@ import {
   cartonFrontMaps,
   flatPouchFrontMap,
   preferredStructureTurn,
+  REUPLOAD_STRUCTURE_SOURCE,
   sameStructureLayerSelection,
   selectedStructureLayerIds,
   defaultStructureLayerIds,
@@ -23,6 +24,20 @@ import {
 
 const STRUCTURE_INPUT_GUIDE_KEY = "beian:structure-input-guide:v1";
 const autoSubmittedStructureJobs = new Set<string>();
+const STRUCTURE_INPUT_LABELS = {
+  source: "按原稿重新识别",
+  "retry-layers": "按当前图层重新识别",
+  layers: "重新识别结构",
+};
+
+type StructureInputMode = keyof typeof STRUCTURE_INPUT_LABELS;
+type StructureInputSubmission =
+  | { action: "automatic"; mode: "layers" }
+  | { action: "primary"; mode: StructureInputMode }
+  | { action: "secondary"; mode: "retry-layers" };
+type LayerSelectionError =
+  | { attempt: string | null; kind: "error"; message: string }
+  | { attempt: string | null; kind: "source-unavailable" };
 
 type Props = {
   job: MockupJob;
@@ -40,23 +55,29 @@ export function StructureConfirmPanel({ job, canConfirmStructure, canAdmin = fal
     () => (preview?.net_proposals || []).filter((item) => structureProposalHasRealPolygons(item, faces)),
     [faces, preview?.net_proposals],
   );
-  const [selectedLayerIds, setSelectedLayerIds] = useState<string[]>(
-    () => (structureInput ? defaultStructureLayerIds(structureInput) : []),
+  const initialLayerIds = useMemo(
+    () => structureInput ? defaultStructureLayerIds(structureInput) : [],
+    [structureInput],
   );
-  const [selectingLayers, setSelectingLayers] = useState(false);
-  const [layerSelectionError, setLayerSelectionError] = useState<string | null>(null);
+  const attempt = job.job_started_at ?? null;
+  const [layerEdits, setLayerEdits] = useState<{ attempt: string | null; ids: string[] } | null>(null);
+  const [submission, setSubmission] = useState<StructureInputSubmission | null>(null);
+  const [selectionError, setSelectionError] = useState<LayerSelectionError | null>(null);
+  const layerSelectionError = selectionError?.attempt === attempt ? selectionError : null;
   const [hoveredLayerId, setHoveredLayerId] = useState("");
   const [focusedLayerId, setFocusedLayerId] = useState("");
   const [rasterSize, setRasterSize] = useState<ArtworkSize>();
   const [showLayerGuide, setShowLayerGuide] = useState(false);
-  const [autoSubmittingLayers, setAutoSubmittingLayers] = useState(false);
+  const selectedLayerIds = layerEdits?.attempt === attempt ? layerEdits.ids : initialLayerIds;
   const normalizedLayerIds = structureInput
     ? selectedStructureLayerIds(structureInput, selectedLayerIds)
     : [];
   const selectedLayerSet = new Set(normalizedLayerIds);
   const inputLayers = useMemo(() => structureInput && structureInputLayers(structureInput), [structureInput]);
   const candidateCount = inputLayers?.candidates.length || 0;
-  const currentLayerIds = structureInput?.selected_ids || [];
+  const hadSelection = Boolean(structureInput?.selected_ids.length);
+  const sourceScan = structureInput?.source_scan;
+  const sourceUnavailable = sourceScan === "unavailable" || layerSelectionError?.kind === "source-unavailable";
   const sameLayerSelection = structureInput
     ? sameStructureLayerSelection(structureInput, selectedLayerIds)
     : false;
@@ -77,13 +98,13 @@ export function StructureConfirmPanel({ job, canConfirmStructure, canAdmin = fal
   );
 
   useEffect(() => {
-    if (!canConfirmStructure || currentLayerIds.length || !candidateCount) return;
+    if (!canConfirmStructure || hadSelection || sourceScan || !candidateCount) return;
     try {
       setShowLayerGuide(window.localStorage.getItem(STRUCTURE_INPUT_GUIDE_KEY) !== "done");
     } catch {
       setShowLayerGuide(true);
     }
-  }, [canConfirmStructure, currentLayerIds.length, job.id, candidateCount]);
+  }, [canConfirmStructure, hadSelection, sourceScan, job.id, candidateCount]);
 
   function dismissLayerGuide() {
     setShowLayerGuide(false);
@@ -95,63 +116,89 @@ export function StructureConfirmPanel({ job, canConfirmStructure, canAdmin = fal
   }
 
   function toggleLayer(candidateId: string, checked: boolean) {
-    setLayerSelectionError(null);
     if (checked && !selectedLayerSet.has(candidateId) && normalizedLayerIds.length >= 16) {
-      setLayerSelectionError("一次最多选择 16 个结构图层。");
+      setSelectionError({ attempt, kind: "error", message: "一次最多选择 16 个结构图层。" });
       return;
     }
+    setSelectionError(null);
     if (checked) dismissLayerGuide();
-    setSelectedLayerIds((current) => {
-      if (!checked) return current.filter((id) => id !== candidateId);
-      if (current.includes(candidateId)) return current;
-      return [...current, candidateId];
-    });
-  }
-
-  async function submitLayers(retryCurrent = false) {
-    if (!canConfirmStructure || selectingLayers || !normalizedLayerIds.length || sameLayerSelection !== retryCurrent) return;
-    setSelectingLayers(true);
-    setLayerSelectionError(null);
-    try {
-      const next = await api.selectMockupStructureInput(
-        job.id,
-        normalizedLayerIds,
-        retryCurrent ? job.job_started_at ?? null : undefined,
-      );
-      onConfirmed(next);
-      message.success("已提交结构层，正在重新识别结构。");
-    } catch (error) {
-      setLayerSelectionError(error instanceof Error ? error.message : "结构层选择失败，请刷新后重试");
-    } finally {
-      setSelectingLayers(false);
-    }
+    const ids = checked ? [...selectedLayerSet, candidateId] : normalizedLayerIds.filter((id) => id !== candidateId);
+    setLayerEdits({ attempt, ids });
   }
 
   const layerPickerOpen = Boolean(
     canAdmin
     && !job.flat_pouch_faces
     && job.structure_status === "review_required"
-    && (candidateCount || inputLayers?.plates.length)
+    && (candidateCount || inputLayers?.plates.length || sourceScan)
     && !proposals.length,
   );
-  const hadSelection = currentLayerIds.length > 0;
+  const canRescanSource = layerPickerOpen
+    && canConfirmStructure
+    && !sourceUnavailable
+    && sourceScan === "available";
+  const retrySource = canRescanSource
+    && (!normalizedLayerIds.length || (
+      normalizedLayerIds.length === initialLayerIds.length
+      && normalizedLayerIds.every((id, index) => id === initialLayerIds[index])
+    ));
+  let submitMode: StructureInputMode = "layers";
+  if (retrySource) submitMode = "source";
+  else if (sameLayerSelection && normalizedLayerIds.length) submitMode = "retry-layers";
+  const canEditInput = layerPickerOpen && canConfirmStructure && !sourceUnavailable && !submission;
+  const canSubmitInput = canEditInput
+    && (retrySource || normalizedLayerIds.length > 0);
+
+  async function submitStructureInput(input: StructureInputSubmission) {
+    if (!canSubmitInput) return;
+
+    const fromSource = input.mode === "source";
+    setSubmission(input);
+    setSelectionError(null);
+    try {
+      const next = await api.submitMockupStructureInput(job.id, fromSource
+        ? { mode: "source", retry_started_at: attempt }
+        : { candidate_ids: normalizedLayerIds, retry_started_at: attempt });
+      onConfirmed(next);
+      message.success(fromSource ? "已提交原稿，正在重新识别结构。" : "已提交结构层，正在重新识别结构。");
+    } catch (error) {
+      const sourceRejected = error instanceof ApiError && error.code === "packaging_structure_source_unavailable";
+      const stale = error instanceof ApiError && error.code === "packaging_structure_selection_stale";
+      const uncertain = !(error instanceof ApiError) || error.brokenApi || error.status >= 500 || error.status === 408;
+      let errorCopy = error instanceof Error ? error.message : "提交失败，请重新打开本单查看。";
+      if (stale || sourceRejected || uncertain) {
+        try {
+          const next = await api.refreshMockup(job.id);
+          onConfirmed(next);
+          if (!next.structure_input || (next.job_started_at ?? null) !== attempt || next.structure_input.source_scan !== sourceScan) return;
+          if (uncertain) errorCopy = "提交结果未确认，可以重新识别。";
+        } catch {
+          if (uncertain) errorCopy = "暂时无法确认提交结果，请重新打开本单查看。";
+        }
+      }
+      setSelectionError(sourceRejected
+        ? { attempt, kind: "source-unavailable" }
+        : { attempt, kind: "error", message: errorCopy });
+    } finally {
+      setSubmission(null);
+    }
+  }
+
   const autoSubmitLayers = Boolean(
     layerPickerOpen
     && structureInput
     && shouldAutoSubmitStructureLayers(structureInput)
     && canConfirmStructure
-    && !hadSelection
     && !layerSelectionError,
   );
   const autoSubmitPending = autoSubmitLayers && !autoSubmittedStructureJobs.has(job.id);
 
   useEffect(() => {
-    if (!autoSubmitPending || selectingLayers || !normalizedLayerIds.length || sameLayerSelection) return;
+    if (!autoSubmitPending || !canSubmitInput || submitMode !== "layers") return;
     if (autoSubmittedStructureJobs.has(job.id)) return;
     autoSubmittedStructureJobs.add(job.id);
-    setAutoSubmittingLayers(true);
-    void submitLayers().finally(() => setAutoSubmittingLayers(false));
-  }, [autoSubmitPending, job.id, normalizedLayerIds.length, sameLayerSelection, selectingLayers]);
+    void submitStructureInput({ mode: "layers", action: "automatic" });
+  }, [autoSubmitPending, canSubmitInput, job.id, submitMode]);
 
   const issue = structureIssueCopy(job, { desk: canAdmin });
   const pouchOutlineUnverified = job.structure_code === "structure_flat_pouch_outline_unverified";
@@ -171,7 +218,7 @@ export function StructureConfirmPanel({ job, canConfirmStructure, canAdmin = fal
     );
   }
   if (layerPickerOpen && structureInput && inputLayers) {
-    if (autoSubmitPending || autoSubmittingLayers) {
+    if (autoSubmitPending || submission?.action === "automatic") {
       return (
         <div className="structure-confirm">
           <Alert
@@ -184,17 +231,82 @@ export function StructureConfirmPanel({ job, canConfirmStructure, canAdmin = fal
       );
     }
     let layerDescription = "勾选实际承载刀线、折线的图层，再重新识别结构。";
-    if (!candidateCount) layerDescription = "请检查源稿中的刀版或刀线，再重新上传。";
-    else if (pouchOutlineUnverified) layerDescription = issue;
-    else if (hadSelection) layerDescription = issue;
+    if (sourceUnavailable) layerDescription = REUPLOAD_STRUCTURE_SOURCE;
+    else if (sourceScan || (!candidateCount && job.structure_code === "structure_semantics_missing")) layerDescription = issue;
+    else if (!candidateCount) layerDescription = "请检查源稿中的刀版或刀线，再重新上传。";
+    else if (pouchOutlineUnverified || hadSelection) layerDescription = issue;
+    const layerIssue = hadSelection || sourceScan || sourceUnavailable || pouchOutlineUnverified || !candidateCount;
+    let layerTitle = "请选择刀版或刀线所在图层";
+    if (sourceUnavailable) layerTitle = "原稿不可用";
+    else if (sourceScan === "attempted") layerTitle = "原稿结构仍未通过验证";
+    else if (!candidateCount) layerTitle = "这份稿没有可选的结构层";
+    else if (hadSelection) layerTitle = "这组线无法出图";
+
+    let primaryMode = submitMode;
+    if (!sourceUnavailable && submission?.action === "primary") primaryMode = submission.mode;
+    else if (!sourceUnavailable && submission?.action === "secondary") primaryMode = "source";
+    const submitLabel = STRUCTURE_INPUT_LABELS[primaryMode];
+    const showLayerRetry = (!sourceUnavailable && submission?.action === "secondary")
+      || (retrySource && sameLayerSelection && normalizedLayerIds.length > 0);
+    let actionHint = "请至少选择一个真实结构图层。";
+    if (sourceUnavailable) actionHint = "";
+    else if (!canConfirmStructure) actionHint = "当前账号不能选择结构图层。";
+    else if (submission?.mode === "source") actionHint = "正在扫描本单保存的原稿。";
+    else if (submission) actionHint = "正在用所选图层重新识别结构。";
+    else if (retrySource) actionHint = "将扫描本单保存的原稿。";
+    else if (normalizedLayerIds.length) actionHint = `已选 ${normalizedLayerIds.length} 个图层，可以重新识别。`;
+    const layerActions = (
+      <div className="structure-confirm-actions">
+        {layerSelectionError?.kind === "error" && !sourceUnavailable ? (
+          <Alert
+            className="structure-confirm-error"
+            type="error"
+            showIcon
+            title={layerSelectionError.message}
+          />
+        ) : (
+          <span role="status">{actionHint}</span>
+        )}
+        {showLayerRetry ? (
+          <Button
+            type="link"
+            disabled={!canSubmitInput}
+            loading={submission?.action === "secondary"}
+            onClick={() => void submitStructureInput({ mode: "retry-layers", action: "secondary" })}
+          >
+            {STRUCTURE_INPUT_LABELS["retry-layers"]}
+          </Button>
+        ) : null}
+        <Button
+          aria-label={submitLabel}
+          type="primary"
+          disabled={!canSubmitInput}
+          loading={submission?.action === "primary"}
+          onClick={() => void submitStructureInput({ mode: submitMode, action: "primary" })}
+        >
+          {submitLabel}
+        </Button>
+      </div>
+    );
+    const layerAlert = (
+      <Alert
+        type={layerIssue ? "warning" : "info"}
+        showIcon
+        title={layerTitle}
+        description={layerDescription}
+      />
+    );
+    if (!candidateCount && !inputLayers.plates.length) {
+      return (
+        <div className="structure-confirm structure-input-confirm">
+          {layerAlert}
+          {!sourceUnavailable && (retrySource || submission || layerSelectionError) ? layerActions : null}
+        </div>
+      );
+    }
     return (
       <div className="structure-confirm structure-input-confirm">
-        <Alert
-          type={hadSelection || !candidateCount || pouchOutlineUnverified ? "warning" : "info"}
-          showIcon
-          title={!candidateCount ? "这份稿没有可选的结构层" : hadSelection ? "这组线无法出图" : "请选择刀版或刀线所在图层"}
-          description={layerDescription}
-        />
+        {layerAlert}
         <div className="structure-confirm-layout structure-input-layout">
           <div className="structure-map-shell structure-input-preview">
             <MockupZoomableArtwork
@@ -259,7 +371,7 @@ export function StructureConfirmPanel({ job, canConfirmStructure, canAdmin = fal
 
           <div className="structure-guide-card">
             <div className="structure-guide">
-              {showLayerGuide ? (
+              {showLayerGuide && !sourceScan && !sourceUnavailable ? (
                 <div
                   aria-label="三步完成结构确认"
                   aria-modal="false"
@@ -278,7 +390,7 @@ export function StructureConfirmPanel({ job, canConfirmStructure, canAdmin = fal
                     <Checkbox
                       checked={selectedLayerSet.has(candidate.id)}
                       className="structure-layer-option"
-                      disabled={!canConfirmStructure || selectingLayers}
+                      disabled={!canEditInput}
                       key={candidate.id}
                       onBlur={() => setFocusedLayerId("")}
                       onFocus={() => setFocusedLayerId(candidate.id)}
@@ -320,36 +432,11 @@ export function StructureConfirmPanel({ job, canConfirmStructure, canAdmin = fal
               ) : null}
               {structureInput.truncated ? (
                 <p className="structure-input-truncated">
-                  图层较多，列表未显示全部。请整理图层后重新上传。
+                  图层较多，列表未显示全部。{canRescanSource ? "" : "请整理图层后重新上传。"}
                 </p>
               ) : null}
             </div>
-            <div className="structure-confirm-actions">
-              {layerSelectionError ? (
-                <Alert
-                  className="structure-confirm-error"
-                  type="error"
-                  showIcon
-                  title={layerSelectionError}
-                />
-              ) : (
-                <span>
-                  {canConfirmStructure
-                    ? normalizedLayerIds.length
-                      ? `已选 ${normalizedLayerIds.length} 个图层，可以重新识别。`
-                      : "请至少选择一个真实结构图层。"
-                    : "当前账号不能选择结构图层。"}
-                </span>
-              )}
-              <Button
-                type="primary"
-                disabled={!canConfirmStructure || !normalizedLayerIds.length || selectingLayers}
-                loading={selectingLayers}
-                onClick={() => void submitLayers(sameLayerSelection)}
-              >
-                {sameLayerSelection && normalizedLayerIds.length ? "按当前图层重新识别" : "重新识别结构"}
-              </Button>
-            </div>
+            {layerActions}
           </div>
         </div>
       </div>

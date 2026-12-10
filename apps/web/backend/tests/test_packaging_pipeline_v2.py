@@ -177,6 +177,176 @@ def test_default_preflight_uses_mixed_dieline_only_for_a_confirmable_carton(
         assert proposals[0]["valid_anchors"]
 
 
+@pytest.mark.parametrize("case,expected_code,uses_mixed", [
+    ("ordinary", "structure_box_net_missing", False),
+    ("dirty", "structure_face_mapping_incomplete", True),
+    ("unsafe-alternate", "structure_box_net_missing", False),
+    ("corrupt-pdf", "structure_box_net_missing", False),
+    ("multiple-pages", "structure_box_net_missing", False),
+    ("outside-artboard", "structure_box_net_missing", False),
+    ("wrong-artboard", "structure_box_net_missing", False),
+    ("save-timeout", "structure_box_net_missing", False),
+    ("missing-candidate", "structure_box_net_missing", False),
+    ("changed-source", "packaging_structure_selection_stale", False),
+    ("changed-after-export", "packaging_structure_selection_stale", False),
+    ("good-proposal", "structure_face_mapping_incomplete", False),
+    ("over-budget", "structure_limit_exceeded", False),
+    ("explicit-assignment", "structure_box_net_missing", False),
+    ("bag", None, False),
+])
+def test_source_rescan_keeps_the_best_verified_structure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, expected_code: str | None, uses_mixed: bool,
+):
+    pipeline = pipeline_module()
+    product, source = prepare_v2_product(tmp_path)
+    artwork = tmp_path / product.pop("artwork_pdf")
+    sidecar = tmp_path / product.pop("structure_sidecar")
+    artwork_bytes = artwork.read_bytes()
+    proposal = json.loads(sidecar.read_text())
+    rectangle_edges = set(next(face["boundary"] for face in proposal["faces"] if face["role"] == "front"))
+    proposal["source"]["adapter"] = "illustrator-stroke-proposal/1"
+    proposal.update(faces=[], folds=[], root_face=None, validation={
+        "status": "review_required", "errors": ["structure_proposal_requires_confirmation"], "warnings": [],
+    })
+    rectangle = {**proposal, "edges": [edge for edge in proposal["edges"] if edge["id"] in rectangle_edges]}
+    normal = deepcopy(proposal if case == "good-proposal" else rectangle)
+    if case == "over-budget":
+        normal["validation"]["errors"].append("structure_limit_exceeded")
+    if case == "bag":
+        product["display_name"] = "单片面膜"
+        vertex_ids = {edge[end] for edge in normal["edges"] for end in ("start", "end")}
+        normal["vertices"] = [
+            {**vertex, "x": (vertex["x"] - 50) * 2 + 20, "y": (vertex["y"] - 20) * 1.6 + 5}
+            for vertex in normal["vertices"] if vertex["id"] in vertex_ids
+        ]
+        for edge in normal["edges"]:
+            edge["assignment"] = "cut"
+    if case == "explicit-assignment":
+        product["semantic_assignments"] = {"layers": {"刀版": "cut"}}
+    if case != "ordinary":
+        product["structure_source_rescan_sha256"] = proposal["source"]["sha256"]
+    template = tmp_path / product["template"]
+    template.write_text(json.dumps({**json.loads(template.read_text()), "print_layers": ["印刷"]}))
+    illustrator = tmp_path / "Illustrator.app"
+    illustrator.mkdir()
+    exports = []
+
+    if case in {"multiple-pages", "wrong-artboard"}:
+        with pymupdf.open(stream=artwork_bytes, filetype="pdf") as document:
+            if case == "multiple-pages":
+                document.new_page()
+            else:
+                document[0].set_mediabox(pymupdf.Rect(0, 0, 120, 90))
+            mixed_artwork_bytes = document.tobytes()
+    elif case == "corrupt-pdf":
+        mixed_artwork_bytes = b"%PDF-1.7\n"
+    else:
+        mixed_artwork_bytes = artwork_bytes
+
+    def worker(command, capture_output, text):
+        config = json.loads(Path(command[2]).read_text())
+        exports.append(config)
+        result = {"attempt_id": config["attempt_id"], "success": True, "layers": ["刀版", "印刷"]}
+        if config.get("mixed_dieline_only"):
+            assert config.get("source_rescan") is True
+            assert "full_pdf" not in config
+            assert Path(config["print_pdf"]).parent != Path(exports[0]["print_pdf"]).parent
+            if case == "save-timeout":
+                Path(config["print_pdf"]).write_bytes(b"%PDF-1.7\n")
+                # The Windows watchdog cleans its own transaction on a stalled save.
+                Path(config["print_pdf"]).unlink()
+                error = {"kind": "illustrator_agent_error", "code": "illustrator_save_timeout",
+                         "message": "Illustrator save made no progress; ended and restarted"}
+                return subprocess.CompletedProcess(command, 2, "", json.dumps(error))
+            if case == "changed-source":
+                error = {"kind": "illustrator_agent_error", "code": "packaging_structure_selection_stale"}
+                return subprocess.CompletedProcess(command, 2, "", json.dumps(error))
+            if case == "missing-candidate":
+                result["mixed_dieline_found"] = False
+                outputs = {}
+            else:
+                alternate = deepcopy(rectangle if case == "unsafe-alternate" else proposal)
+                if case == "outside-artboard":
+                    for vertex in alternate["vertices"]:
+                        vertex["x"] += 200
+                result["mixed_dieline_found"] = True
+                outputs = {"structure_json": json.dumps(alternate).encode(), "print_pdf": mixed_artwork_bytes}
+        else:
+            if config.get("source_rescan"):
+                assert "mixed_structure_json" not in config
+                assert "mixed_print_pdf" not in config
+            result["proposal_layer_candidates"] = [{"name": "刀版", "stroke_only_path_count": 1}]
+            outputs = {"full_pdf": artwork_bytes, "print_pdf": artwork_bytes, "structure_json": json.dumps(normal).encode()}
+        for key, data in outputs.items():
+            Path(config[key]).write_bytes(data)
+            result[key] = config[key]
+        Path(config["result_json"]).write_text(json.dumps(result))
+        if case == "changed-after-export" and config.get("mixed_dieline_only"):
+            source.write_bytes(b"changed after Illustrator exported the verified source")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(pipeline.subprocess, "run", worker)
+    args = (product, tmp_path, tmp_path / "output", False, {"application": str(illustrator)})
+    if case == "bag":
+        job = pipeline.preflight_product_v2(*args)
+        assert job["flat_pouch_faces"] == 1
+        assert job["normalized_print_pdf"] == exports[0]["print_pdf"]
+        assert job["normalized_structure_sidecar"] == exports[0]["structure_json"]
+    elif case in {"changed-source", "changed-after-export"}:
+        with pytest.raises(pipeline.PipelineError) as caught:
+            pipeline.preflight_product_v2(*args)
+        assert caught.value.code == expected_code
+    else:
+        with pytest.raises(pipeline.PipelineHold) as caught:
+            pipeline.preflight_product_v2(*args)
+        hold = caught.value
+        assert hold.code == expected_code
+        assert hold.status == ("unsupported" if case == "over-budget" else "review_required")
+        selected_export = exports[1] if uses_mixed else exports[0]
+        assert hold.details["artwork_pdf"] == selected_export["print_pdf"]
+        assert hold.details["structure_sidecar"] == selected_export["structure_json"]
+        assert Path(hold.details["artwork_preview"]).is_file()
+        resolution = json.loads(hold.resolution_path.read_text())
+        if uses_mixed:
+            assert resolution["topology"]["net_proposals"][0]["valid_anchors"]
+            assert not resolution.get("input_candidates", {}).get("proposal_layers")
+        elif case == "save-timeout":
+            assert resolution["input_candidates"]["proposal_layers"][0]["name"] == "刀版"
+            attempt_path, = hold.resolution_path.parent.glob("structure_attempts/*.json")
+            record = json.loads(attempt_path.read_text())
+            assert record["code"] == "structure_box_net_missing"
+            assert record["mixed_dieline"] == {"outcome": "failed", "code": "illustrator_timeout"}
+    assert exports[0].get("source_rescan", False) is (case != "ordinary")
+    assert len(exports) == (1 if case in {"ordinary", "good-proposal", "over-budget", "explicit-assignment", "bag"} else 2)
+    assert Path(exports[0]["full_pdf"]).read_bytes() == artwork_bytes
+    assert Path(exports[0]["print_pdf"]).read_bytes() == artwork_bytes
+    assert json.loads(Path(exports[0]["structure_json"]).read_text()) == normal
+
+
+@pytest.mark.parametrize("conflict", [None, "proposal_layers", "structure_sidecar", "artwork_pdf"])
+def test_source_rescan_requires_its_current_source_and_exclusive_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, conflict: str | None,
+):
+    pipeline = pipeline_module()
+    product, source = prepare_v2_product(tmp_path)
+    attached_inputs = {key: product.pop(key) for key in ("structure_sidecar", "artwork_pdf")}
+    attached_inputs["proposal_layers"] = ["刀版"]
+    source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+    product["structure_source_rescan_sha256"] = source_hash if conflict else "0" * 64
+    if conflict:
+        product[conflict] = attached_inputs[conflict]
+    if conflict == "proposal_layers":
+        product["proposal_source_sha256"] = source_hash
+    monkeypatch.setattr(pipeline, "run_illustrator_structure_export", lambda *_args, **_kwargs: pytest.fail(
+        "invalid source rescan reached Illustrator"
+    ))
+
+    with pytest.raises(pipeline.PipelineError) as caught:
+        pipeline.preflight_product_v2(product, tmp_path, tmp_path / "output", False, {})
+
+    assert caught.value.code == ("packaging_structure_selection_invalid" if conflict else "packaging_structure_selection_stale")
+
+
 @pytest.mark.parametrize("change_artwork", [False, True], ids=["same-artwork", "artwork-changed"])
 @pytest.mark.parametrize("profile_id", ["compat-legacy-v0", "packshot-neutral-v1", "packshot-framing-v1"])
 def test_deboss_plate_follows_the_confirmed_artwork(

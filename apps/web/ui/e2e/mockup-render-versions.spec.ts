@@ -201,21 +201,36 @@ test("响应丢失后刷新仅恢复请求，显式确认复用同号同内容",
 });
 
 test("第二 tab 的旧 CAS 得 409；保留灯光，只刷新不自动重投",async({page,context,studioFiles})=>{
-  const state=model();await serve(page,studioFiles,state);
-  const second=await context.newPage();const snapshot=structuredClone(state.job);let stale=true;
-  await serve(second,studioFiles,state,{detail:()=>stale ? snapshot : state.job});
-  await page.goto(`/mockup/${ID}`);await second.goto(`/mockup/${ID}`);
-  await second.getByRole("button",{name:"调灯",exact:true}).click();
-  const light=second.locator('#mockup-studio-lights input[type="range"]').first();await light.fill("1.2");
-  await second.getByRole("button",{name:"出图版本",exact:true}).click();
-  await page.getByRole("button",{name:"出图版本",exact:true}).click();await page.getByRole("button",{name:"重新出图",exact:true}).click();
-  await expect.poll(()=>state.facts.size).toBe(1);state.complete(true);
-  stale=false;await second.getByRole("button",{name:"重新出图",exact:true}).click();
+  const state = model();
+  await serve(page, studioFiles, state);
+  const second = await context.newPage();
+  const snapshot = structuredClone(state.job);
+  const renderPath = `/api/mockups/${ID}/render-generations`;
+  const submissions = () => state.calls.filter(call => call.method === "POST" && call.path === renderPath);
+  await serve(second, studioFiles, state, {
+    detail: () => submissions().length < 2 ? snapshot : state.job,
+  });
+  await page.goto(`/mockup/${ID}`);
+  await second.goto(`/mockup/${ID}`);
+  await second.getByRole("button", { name: "调灯", exact: true }).click();
+  const light = second.locator('#mockup-studio-lights input[type="range"]').first();
+  await light.fill("1.2");
+  await second.getByRole("button", { name: "出图版本", exact: true }).click();
+  await page.getByRole("button", { name: "出图版本", exact: true }).click();
+  await page.getByRole("button", { name: "重新出图", exact: true }).click();
+  await expect.poll(() => state.facts.size).toBe(1);
+  state.complete(true);
+  await expect(second.locator(".mockup-sheet-photos")).toHaveAttribute("data-render-generation", LEGACY);
+  const response = second.waitForResponse(res => res.request().method() === "POST" && new URL(res.url()).pathname === renderPath);
+  await second.getByRole("button", { name: "重新出图", exact: true }).click();
+  expect((await response).status()).toBe(409);
   await expect(second.locator(".mockup-version-status")).toContainText("内容有变化，请刷新后再试。");
-  await expect(second.locator(".mockup-sheet-photos")).toHaveAttribute("data-render-generation",G1);
+  await expect(second.locator(".mockup-sheet-photos")).toHaveAttribute("data-render-generation", G1);
   await expect(light).toHaveValue("1.2");
-  expect(state.calls.filter(call=>call.method === "POST")).toHaveLength(2);expect(state.facts.size).toBe(1);
-  expect(state.unknown).toEqual([]);await second.close();
+  expect(submissions()).toHaveLength(2);
+  expect(state.facts.size).toBe(1);
+  expect(state.unknown).toEqual([]);
+  await second.close();
 });
 
 test("viewer 只读与生产关闭态仍能看历史；窄屏入口可用键盘且没有写按钮",async({page,studioFiles})=>{
