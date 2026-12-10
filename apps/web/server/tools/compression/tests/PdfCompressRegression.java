@@ -13,6 +13,7 @@ import org.apache.pdfbox.cos.COSBase;
 import org.apache.pdfbox.cos.COSDictionary;
 import org.apache.pdfbox.cos.COSInteger;
 import org.apache.pdfbox.cos.COSName;
+import org.apache.pdfbox.cos.COSStream;
 import org.apache.pdfbox.cos.COSString;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
@@ -49,6 +50,31 @@ public final class PdfCompressRegression {
                     "200,100000,32,32000000,134217728,2048");
             check(Arrays.equals(once, imageDigest(output, true)), "shared image is encoded exactly once");
         }
+        Path editable = dir.resolve("editable.pdf");
+        try (PDDocument doc = Loader.loadPDF(aliases.toFile())) {
+            addEditorData(doc, doc.getPage(0).getCOSObject());
+            addEditorData(doc, doc.getDocumentCatalog().getCOSObject());
+            doc.save(editable.toFile());
+        }
+        byte[] editableBytes = Files.readAllBytes(editable);
+        Path filing = dir.resolve("filing.pdf");
+        check(run("inspect", editable.toString()).stdout.contains("\"hasIllustratorEditData\":true"), "finds real editor streams");
+        expectCode(0, "filing", editable.toString(), filing.toString(), DEFAULTS);
+        check(Files.size(filing) < Files.size(editable), "editor streams are not copied");
+        check(Arrays.equals(editableBytes, Files.readAllBytes(editable)), "source file stays byte-identical");
+        check(run("inspect", filing.toString()).stdout.contains("\"hasIllustratorEditData\":false"), "editor data removed");
+        check(Arrays.equals(imageDigest(editable, true), imageDigest(filing, true)), "color image streams stay byte-identical");
+        check(run("boxes", editable.toString()).stdout.equals(run("boxes", filing.toString()).stdout), "page geometry retained");
+        try (PDDocument doc = Loader.loadPDF(filing.toFile())) {
+            check(!doc.getDocument().isXRefStream(), "filing saves a classic cross-reference table");
+            for (COSDictionary owner : new COSDictionary[] { doc.getPage(0).getCOSObject(), doc.getDocumentCatalog().getCOSObject() }) {
+                COSDictionary piece = (COSDictionary) owner.getDictionaryObject("PieceInfo");
+                check("keep".equals(piece.getString("SyntheticOtherEditor")), "other editors' data retained");
+            }
+        }
+        Path plainOut = dir.resolve("plain-filing.pdf");
+        expectCode(2, "filing", single.toString(), plainOut.toString());
+        check(!Files.exists(plainOut), "ordinary PDF has no filing copy");
         Path rejected = dir.resolve("decode-rejected.pdf");
         expectCode(3, "recompress", distinct.toString(), rejected.toString(), "85",
                 "200,100000,32,32000000,134217728,2048");
@@ -68,6 +94,8 @@ public final class PdfCompressRegression {
             Path output = dir.resolve(context + ".out.pdf");
             expectCode(2, "recompress", input.toString(), output.toString(), "85");
             check(!Files.exists(output), "protected signature context is never rewritten: " + context);
+            expectCode(2, "filing", input.toString(), output.toString());
+            check(!Files.exists(output), "protected signature context never produces a filing copy: " + context);
         }
         for (String context : new String[] { "empty-field", "zero-field", "stamp" }) {
             Path input = signature(dir.resolve(context + ".pdf"), context);
@@ -126,6 +154,7 @@ public final class PdfCompressRegression {
         try (PDDocument doc = new PDDocument()) {
             PDPage page = new PDPage();
             doc.addPage(page);
+            addEditorData(doc, page.getCOSObject());
             if (context.equals("empty-field") || context.equals("zero-field")) {
                 PDAcroForm form = new PDAcroForm(doc);
                 doc.getDocumentCatalog().setAcroForm(form);
@@ -163,6 +192,23 @@ public final class PdfCompressRegression {
             doc.save(path.toFile());
         }
         return path;
+    }
+
+    private static void addEditorData(PDDocument doc, COSDictionary owner) throws IOException {
+        COSStream payload = doc.getDocument().createCOSStream();
+        byte[] bytes = new byte[32 * 1024];
+        new java.util.Random(42L).nextBytes(bytes);
+        try (var output = payload.createOutputStream()) {
+            output.write(bytes);
+        }
+        COSDictionary privateData = new COSDictionary();
+        privateData.setItem("AIPDFPrivateData1", payload);
+        COSDictionary editor = new COSDictionary();
+        editor.setItem("Private", privateData);
+        COSDictionary piece = new COSDictionary();
+        piece.setItem("Illustrator", editor);
+        piece.setString("SyntheticOtherEditor", "keep");
+        owner.setItem("PieceInfo", piece);
     }
 
     private static byte[] imageDigest(Path path, boolean requireShared) throws Exception {

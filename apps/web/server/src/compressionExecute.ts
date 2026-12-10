@@ -18,6 +18,8 @@ export type CompressionExecuteResult = {
   status: CompressionFileStatus;
   reason: string | null;
   publish: "copy_source" | "output" | "none";
+  has_illustrator_edit_data?: boolean;
+  smallest_candidate_bytes?: number;
 };
 
 export type CompressionExecutor = (request: CompressionExecuteRequest) => Promise<CompressionExecuteResult>;

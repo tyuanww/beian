@@ -21,6 +21,30 @@ export type CompressionFileStatus =
 
 export type CompressionBatchStatus = "queued" | "running" | "done" | "partial" | "failed";
 
+export type CompressionFilingMode = "check_filing" | "filing";
+
+export function isCompressionFilingMode(value: unknown): value is CompressionFilingMode {
+  return value === "check_filing" || value === "filing";
+}
+
+export function eligibleCompressionFilingMode(file: {
+  media_type: CompressionMediaType;
+  status: CompressionFileStatus;
+  reason: string | null;
+  pdf_action?: CompressionFilingMode;
+  has_illustrator_edit_data?: boolean;
+}): CompressionFilingMode | undefined {
+  if (file.media_type !== "application/pdf" || file.status !== "unmet_target" ||
+      file.reason !== "unmet_target" || file.pdf_action === "filing") return undefined;
+  if (file.has_illustrator_edit_data === true) return "filing";
+  if (file.has_illustrator_edit_data === undefined && file.pdf_action === undefined) return "check_filing";
+  return undefined;
+}
+
+export function isFilingCompressionOutput(file: { status: CompressionFileStatus; pdf_action?: CompressionFilingMode }): boolean {
+  return file.status === "succeeded" && file.pdf_action === "filing";
+}
+
 type RetryClass = "never" | "capability" | "dependency" | "interrupt";
 
 const COMPRESSION_REASON_CLASS: Record<string, RetryClass> = {
@@ -283,6 +307,9 @@ export type PublicCompressionFile = {
   can_retry: boolean;
   key: string | null;
   target_bytes: number | null;
+  filing_action?: "check" | "generate";
+  output_variant?: "filing";
+  smallest_candidate_bytes?: number;
 };
 
 export type PublicCompressionBatch = {
@@ -319,17 +346,9 @@ export function compressionProblem(code: string, reason?: string): CompressionPr
   return new CompressionProblem(found.status, found.code, found.detail, reason);
 }
 
-export function publicCompressionFile(input: {
-  id: string;
-  name: string;
-  media_type: CompressionMediaType;
-  status: CompressionFileStatus;
-  input_bytes: number;
-  output_bytes: number | null;
-  reason: string | null;
-  key: string | null;
-  can_retry: boolean;
-}): PublicCompressionFile {
+export function publicCompressionFile(
+  input: Omit<PublicCompressionFile, "message" | "target_bytes"> & { message?: string | null },
+): PublicCompressionFile {
   const output = input.output_bytes == null || !isDownloadableCompressionStatus(input.status)
     ? null
     : input.output_bytes;
@@ -341,9 +360,12 @@ export function publicCompressionFile(input: {
     input_bytes: input.input_bytes,
     output_bytes: output,
     reason: input.reason,
-    message: compressionReasonMessage(input.reason),
+    message: input.message ?? compressionReasonMessage(input.reason),
     can_retry: input.can_retry,
     key: isDownloadableCompressionStatus(input.status) ? input.key : null,
     target_bytes: input.media_type === "application/pdf" ? PDF_TARGET_BYTES : null,
+    ...(input.filing_action ? { filing_action: input.filing_action } : {}),
+    ...(input.output_variant ? { output_variant: input.output_variant } : {}),
+    ...(input.smallest_candidate_bytes !== undefined ? { smallest_candidate_bytes: input.smallest_candidate_bytes } : {}),
   };
 }

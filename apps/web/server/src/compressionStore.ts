@@ -29,8 +29,10 @@ import {
   type CompressionMediaType,
 } from "./compressionPolicy.js";
 import {
+  isCompressionFilingMode,
   rollupCompressionStatus,
   type CompressionBatchStatus,
+  type CompressionFilingMode,
   type CompressionFileStatus,
 } from "./compressionModel.js";
 import { registerSourceUsageProvider, type SourceUsage } from "./sourceQuota.js";
@@ -76,12 +78,16 @@ export type CompressionFileRecord = {
   policy_fingerprint: string;
   tool_generation: string;
   policy_snapshot?: CompressionPolicySnapshot;
+  pdf_action?: CompressionFilingMode;
+  has_illustrator_edit_data?: boolean;
+  smallest_candidate_bytes?: number;
 };
 
 type CompressionRetryLog = {
   expected_revision: number;
   files_key: string;
   attempt: number;
+  mode?: CompressionFilingMode;
 };
 
 export type CompressionBatchRecord = {
@@ -240,6 +246,11 @@ function fileShapeOk(file: CompressionFileRecord): boolean {
       (file.last_retry_at === null || (typeof file.last_retry_at === "string" && file.last_retry_at.length <= 64)) &&
       typeof file.policy_fingerprint === "string" && file.policy_fingerprint.length > 0 && file.policy_fingerprint.length <= 128 &&
       typeof file.tool_generation === "string" && file.tool_generation.length <= 120 &&
+      (file.pdf_action === undefined || (file.media_type === "application/pdf" && isCompressionFilingMode(file.pdf_action))) &&
+      (file.has_illustrator_edit_data === undefined ||
+        (file.media_type === "application/pdf" && typeof file.has_illustrator_edit_data === "boolean")) &&
+      (file.smallest_candidate_bytes === undefined || (file.media_type === "application/pdf" &&
+        Number.isSafeInteger(file.smallest_candidate_bytes) && file.smallest_candidate_bytes > 0)) &&
       (file.policy_snapshot === undefined || validCompressionPolicySnapshot(file.policy_snapshot)),
   );
 }
@@ -259,7 +270,8 @@ function retryLogShapeOk(item: unknown): item is CompressionRetryLog {
   const value = item as Record<string, unknown>;
   return Number.isSafeInteger(value.expected_revision) && Number(value.expected_revision) >= 1 &&
     typeof value.files_key === "string" && value.files_key.length <= COMPRESSION_MAX_FILES * 16 &&
-    Number.isSafeInteger(value.attempt) && Number(value.attempt) >= 1;
+    Number.isSafeInteger(value.attempt) && Number(value.attempt) >= 1 &&
+    (value.mode === undefined || isCompressionFilingMode(value.mode));
 }
 
 function compressionBatchShapeOk(batch: CompressionBatchRecord): boolean {

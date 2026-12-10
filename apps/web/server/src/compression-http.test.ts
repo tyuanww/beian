@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { beforeEach, describe, it } from "node:test";
 import { makeTestTempDir } from "./testTemp.js";
@@ -17,7 +17,7 @@ const { compressionPolicyFingerprint } = await import("./compressionPolicy.js");
 const { assessCapabilityNow, setCompressionCapabilityForTest } = await import("./compressionProbe.js");
 const { setCompressionExecutorForTest } = await import("./compressionExecute.js");
 const { compressionActiveLeases, compressionSettled, setCompressionAttemptTimeoutForTest, setCompressionClockForTest } = await import("./compressionRuntime.js");
-const { compressionOutputPath, readCompressionBatch } = await import("./compressionStore.js");
+const { compressionOutputPath, compressionSourcePath, readCompressionBatch } = await import("./compressionStore.js");
 const { loadReceipt, stageBuffers } = await import("./uploads.js");
 const { setCompressionStartFaultForTest } = await import("./compressionApi.js");
 
@@ -75,7 +75,11 @@ type PublicBatch = {
     key: string | null;
     target_bytes: number | null;
     reason: string | null;
+    message: string | null;
     can_retry: boolean;
+    filing_action?: "check" | "generate";
+    output_variant?: "filing";
+    smallest_candidate_bytes?: number;
   }>;
 };
 
@@ -94,6 +98,14 @@ async function fetchBatch(id: string, owner: string): Promise<PublicBatch> {
   const response = await app.request(`/api/compressions/${id}`, { headers: auth(owner) });
   assert.equal(response.status, 200);
   return await response.json() as PublicBatch;
+}
+
+function postRetry(id: string, owner: string, body: { expected_revision: number; file_ids?: string[]; mode?: string }) {
+  return app.request(`/api/compressions/${id}/retry`, {
+    method: "POST",
+    headers: { ...auth(owner), "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
 }
 
 describe("compression http", () => {
@@ -233,6 +245,144 @@ describe("compression http", () => {
     });
     assert.equal(changed.status, 202);
     await compressionSettled();
+  });
+
+  it("checks an old failed PDF and publishes one labeled filing copy through the queue", async () => {
+    const owner = "ou_filing_old";
+    const source = pdf("frozen original");
+    const output = pdf("simulated filing output");
+    const calls: Array<string | undefined> = [];
+    setCompressionExecutorForTest(async (request) => {
+      const mode = request.file.pdf_action;
+      calls.push(mode);
+      if (!mode) return { status: "unmet_target", reason: "unmet_target", publish: "none", smallest_candidate_bytes: 12_735_000 };
+      if (mode === "check_filing") {
+        return { status: "unmet_target", reason: "unmet_target", publish: "none", has_illustrator_edit_data: true };
+      }
+      mkdirSync(dirname(request.outputPath), { recursive: true });
+      writeFileSync(request.outputPath, output);
+      return { status: "succeeded", reason: null, publish: "output" };
+    });
+    const receipt = await stage(owner, [{ field: "asset1", name: "花盒.pdf", buf: source }]);
+    const { body: { id } } = await start(owner, receipt.id);
+    const old = await fetchBatch(id, owner);
+    assert.equal(old.files[0].filing_action, "check");
+    assert.equal(old.files[0].can_retry, false);
+    assert.equal(old.files[0].output_bytes, null);
+    assert.equal((await fetchBatch(id, "ou_other")).files[0].filing_action, undefined);
+
+    const check = { expected_revision: old.revision, file_ids: ["asset1"], mode: "check_filing" };
+    assert.equal((await postRetry(id, "ou_other", check)).status, 403);
+    assert.equal((await postRetry(id, owner, { ...check, mode: "filing" })).status, 409);
+    assert.equal((await postRetry(id, owner, { ...check, mode: "other" })).status, 400);
+    assert.equal((await postRetry(id, owner, { ...check, file_ids: undefined })).status, 400);
+    assert.equal((await postRetry(id, owner, { ...check, file_ids: ["asset1", "asset1"] })).status, 400);
+    setCompressionCapabilityForTest({ ...ready(), diskFreeBytes: 1, toolsReady: false });
+    const disk = await postRetry(id, owner, check);
+    assert.equal(disk.status, 507);
+    assert.equal((await disk.json() as { code: string }).code, "disk_space");
+    assert.equal((await fetchBatch(id, owner)).revision, old.revision);
+    assert.deepEqual(calls, [undefined]);
+    setCompressionCapabilityForTest(ready());
+    assert.equal((await postRetry(id, owner, check)).status, 202);
+    await compressionSettled();
+    assert.equal((await postRetry(id, owner, check)).status, 200);
+    const checked = await fetchBatch(id, owner);
+    assert.equal(checked.files[0].filing_action, "generate");
+    assert.equal(checked.files[0].smallest_candidate_bytes, 12_735_000);
+    assert.equal(checked.files[0].key, null);
+    assert.equal((await postRetry(id, owner, { ...check, mode: "filing" })).status, 409);
+
+    const generate = { ...check, expected_revision: checked.revision, mode: "filing" };
+    assert.equal((await postRetry(id, owner, generate)).status, 202);
+    await compressionSettled();
+    assert.equal((await postRetry(id, owner, generate)).status, 200);
+    const done = await fetchBatch(id, owner);
+    assert.equal(done.status, "done");
+    assert.equal(done.files[0].filing_action, undefined);
+    assert.equal(done.files[0].output_variant, "filing");
+    assert.equal(done.files[0].output_bytes, output.length);
+    assert.deepEqual(calls, [undefined, "check_filing", "filing"]);
+    assert.equal(readCompressionBatch(id)?.files[0].manual_retries, 0);
+    assert.deepEqual(readFileSync(compressionSourcePath(id, "asset1")), source);
+
+    const file = await app.request(`/api/compressions/${id}/files/${done.files[0].key}`, { headers: auth(owner) });
+    assert.equal(file.status, 200);
+    assert.match(decodeURIComponent(file.headers.get("content-disposition") || ""), /花盒-备案版\.pdf$/);
+    assert.deepEqual(Buffer.from(await file.arrayBuffer()), output);
+    const zip = await app.request(`/api/compressions/${id}/zip`, { headers: auth(owner) });
+    assert.equal(zip.status, 200);
+    assert.ok(Buffer.from(await zip.arrayBuffer()).includes(Buffer.from("花盒-备案版.pdf")));
+  });
+
+  it("does not expose or accept filing actions for inspected plain or protected PDFs", async () => {
+    const owner = "ou_filing_ineligible";
+    setCompressionExecutorForTest(async ({ file }) => file.id === "asset1"
+      ? { status: "unmet_target", reason: "unmet_target", publish: "none",
+        has_illustrator_edit_data: file.pdf_action === "check_filing" ? false : undefined }
+      : { status: "unsupported", reason: "signature_over_limit", publish: "none", has_illustrator_edit_data: true });
+    const receipt = await stage(owner, [
+      { field: "asset1", name: "plain.pdf", buf: pdf() },
+      { field: "asset2", name: "protected.pdf", buf: pdf() },
+    ]);
+    const { body: { id } } = await start(owner, receipt.id);
+    setCompressionCapabilityForTest({ ...ready("updated-tools"), policyFingerprint: "updated-policy" });
+    const old = await fetchBatch(id, owner);
+    assert.equal(old.files[0].filing_action, "check");
+    assert.equal(old.files[0].can_retry, true);
+    assert.equal((await postRetry(id, owner, {
+      expected_revision: old.revision, file_ids: ["asset1"], mode: "check_filing",
+    })).status, 202);
+    await compressionSettled();
+    const done = await fetchBatch(id, owner);
+    assert.match(done.files[0].message ?? "", /未检测到可移除的 Illustrator 编辑数据/);
+    assert.equal(done.files[0].can_retry, true);
+    assert.equal(readCompressionBatch(id)?.files[0].policy_fingerprint, compressionPolicyFingerprint());
+    assert.equal(readCompressionBatch(id)?.files[0].tool_generation, ready().toolGeneration);
+    for (const file of done.files) {
+      assert.equal(file.filing_action, undefined);
+      const request = { expected_revision: done.revision, file_ids: [file.id] };
+      assert.equal((await postRetry(id, owner, { ...request, mode: "filing" })).status, 409);
+      assert.equal((await postRetry(id, owner, { ...request, mode: "check_filing" })).status, 409);
+    }
+    assert.equal((await postRetry(id, owner, { expected_revision: done.revision, file_ids: ["asset1"] })).status, 202);
+    await compressionSettled();
+  });
+
+  it("retries an interrupted filing job in its original mode and reports an oversized result without a download", async () => {
+    const owner = "ou_filing_resume";
+    const calls: Array<string | undefined> = [];
+    setCompressionExecutorForTest(async ({ file }) => {
+      calls.push(file.pdf_action);
+      if (calls.length === 1) {
+        return { status: "unmet_target", reason: "unmet_target", publish: "none", has_illustrator_edit_data: true, smallest_candidate_bytes: 10_222_000 };
+      }
+      if (calls.length === 2) return { status: "failed", reason: "interrupted", publish: "none" };
+      return { status: "unmet_target", reason: "unmet_target", publish: "none", smallest_candidate_bytes: 10_333_000 };
+    });
+    const receipt = await stage(owner, [{ field: "asset1", name: "稿件.pdf", buf: pdf() }]);
+    const { body: { id } } = await start(owner, receipt.id);
+    const original = await fetchBatch(id, owner);
+    assert.equal(original.files[0].filing_action, "generate");
+    const generate = { expected_revision: original.revision, file_ids: ["asset1"], mode: "filing" };
+    setCompressionCapabilityForTest({ ...ready(), missing: ["java"], toolsReady: false });
+    assert.equal((await fetchBatch(id, owner)).files[0].filing_action, undefined);
+    assert.equal((await postRetry(id, owner, generate)).status, 409);
+    setCompressionCapabilityForTest(ready());
+    assert.equal((await postRetry(id, owner, generate)).status, 202);
+    await compressionSettled();
+    const interrupted = await fetchBatch(id, owner);
+    assert.equal(interrupted.files[0].can_retry, true);
+    assert.equal((await postRetry(id, owner, { expected_revision: interrupted.revision, file_ids: ["asset1"] })).status, 202);
+    await compressionSettled();
+    const done = await fetchBatch(id, owner);
+    assert.deepEqual(calls, [undefined, "filing", "filing"]);
+    assert.equal(done.files[0].smallest_candidate_bytes, 10_222_000);
+    assert.equal(done.files[0].output_bytes, null);
+    assert.equal(done.files[0].filing_action, undefined);
+    assert.equal(done.files[0].output_variant, undefined);
+    assert.equal(done.files[0].key, null);
+    assert.equal((await postRetry(id, owner, { ...generate, expected_revision: done.revision })).status, 409);
   });
 
   it("downloads a published file, zips only successes, and drains a lease before delete", async () => {

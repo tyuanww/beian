@@ -1,7 +1,12 @@
 import { createReadStream, lstatSync, openSync, readSync, closeSync } from "node:fs";
 import type { Context } from "hono";
 import type { Session } from "./auth.js";
-import { compressionProblem, type PublicCompressionBatch } from "./compressionModel.js";
+import {
+  compressionProblem,
+  isCompressionFilingMode,
+  isFilingCompressionOutput,
+  type PublicCompressionBatch,
+} from "./compressionModel.js";
 import {
   COMPRESSION_GLOBAL_ACTIVE,
   COMPRESSION_GLOBAL_SOURCE_BYTES,
@@ -40,6 +45,7 @@ import {
   removeCompressionWorkdir,
   quarantineUnreadableCompression,
   writeCompressionReceiptPointer,
+  type CompressionFileRecord,
 } from "./compressionStore.js";
 import { enqueueCompression, removeCompression, retryCompression } from "./jobs.js";
 import { isTid, viewerFromSession } from "./tasks.js";
@@ -219,6 +225,12 @@ function zipEntryName(name: string, used: Set<string>): string {
   return unique;
 }
 
+function resultName(file: CompressionFileRecord): string {
+  if (!isFilingCompressionOutput(file)) return file.name;
+  const stem = file.name.replace(/\.pdf$/i, "").slice(0, 110).replace(/\p{Surrogate}/gu, "");
+  return `${stem}-备案版.pdf`;
+}
+
 function verifiedCompressionOutput(id: string, fileId: string, expectedBytes: number): string | null {
   const path = compressionOutputPath(id, fileId);
   try {
@@ -274,7 +286,11 @@ export function registerCompressionRoutes(
     if (!viewer.admin && viewer.id !== batch.owner_id) throw compressionProblem("compression_forbidden");
     const body = await c.req.json().catch(() => {
       throw compressionProblem("compression_query_invalid");
-    }) as { expected_revision?: unknown; file_ids?: unknown };
+    }) as { expected_revision?: unknown; file_ids?: unknown; mode?: unknown } | null;
+    if (!body || typeof body !== "object" || Array.isArray(body) ||
+        (body.mode !== undefined && !isCompressionFilingMode(body.mode))) {
+      throw compressionProblem("compression_query_invalid");
+    }
     if (body.file_ids != null && (!Array.isArray(body.file_ids) || body.file_ids.some((item) => typeof item !== "string"))) {
       throw compressionProblem("compression_query_invalid");
     }
@@ -282,6 +298,7 @@ export function registerCompressionRoutes(
       id,
       Number(body.expected_revision),
       body.file_ids as string[] | undefined,
+      body.mode,
     );
     return c.json(toPublicCompression(result.batch, viewer), result.replay ? 200 : 202);
   });
@@ -302,7 +319,7 @@ export function registerCompressionRoutes(
     const stream = compressionDownloadStream(id, viewerFromSession(session).id, createReadStream(path));
     c.header("content-type", file.media_type);
     c.header("content-length", String(file.output_bytes));
-    c.header("content-disposition", `attachment; filename*=UTF-8''${encodeURIComponent(file.name)}`);
+    c.header("content-disposition", `attachment; filename*=UTF-8''${encodeURIComponent(resultName(file))}`);
     return c.body(stream);
   });
 
@@ -319,7 +336,7 @@ export function registerCompressionRoutes(
       if (file.output_bytes == null) throw compressionProblem("compression_file_missing");
       const path = verifiedCompressionOutput(id, file.id, file.output_bytes);
       if (!path) throw compressionProblem("compression_file_missing");
-      return { name: zipEntryName(file.name, used), path };
+      return { name: zipEntryName(resultName(file), used), path };
     });
     if (!entries.length) throw compressionProblem("compression_zip_empty");
     const stream = compressionDownloadStream(id, viewerFromSession(session).id, compressionZipStream(entries));

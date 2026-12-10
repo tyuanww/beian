@@ -46,6 +46,46 @@ test("压缩上传复用分片 receipt，刷新详情并只重试服务端允许
   await expect(page.getByRole("button", { name: /下载结果\s*ZIP/ })).toBeDisabled();
 });
 
+test("旧压缩失败单先检查再生成备案版，界面只提供合格结果下载", async ({ page }) => {
+  const current = batch();
+  const filing = current.files[1];
+  filing.can_retry = false;
+  filing.filing_action = "check";
+  filing.smallest_candidate_bytes = 12_735_000;
+  current.files.push({ ...filing, id: "asset3", name: "签名报告.pdf", status: "unsupported",
+    reason: "signature_over_limit", message: "超过 10 MB 的已签名 PDF 不会重写",
+    filing_action: undefined, smallest_candidate_bytes: undefined });
+  const requests: unknown[] = [];
+  await page.route(`**/api/compressions/${id}/retry`, async route => {
+    const request = route.request().postDataJSON() as { mode: string };
+    requests.push(request);
+    current.revision += 1;
+    if (request.mode === "check_filing") {
+      filing.filing_action = "generate";
+    } else {
+      Object.assign(filing, { status: "succeeded", reason: null, message: null, output_bytes: 6_353_545,
+        output_variant: "filing", filing_action: undefined, smallest_candidate_bytes: undefined, key: "file-asset2" });
+    }
+    await route.fulfill({ status: 202, json: current });
+  });
+  await page.route(`**/api/compressions/${id}`, route => route.fulfill({ json: current }));
+  await page.goto(`/compress/${id}`);
+  const row = page.getByRole("row").filter({ hasText: "检测报告.pdf" });
+  const protectedRow = page.getByRole("row").filter({ hasText: "签名报告.pdf" });
+  await expect(row.getByText("最小候选 12.73 MB")).toBeVisible();
+  await expect(row.getByRole("button", { name: "生成备案版 PDF", exact: true })).toHaveCount(0);
+  await expect(protectedRow.getByRole("button", { name: /备案版/ })).toHaveCount(0);
+  await row.getByRole("button", { name: "检查能否生成备案版" }).click();
+  await expect(row.getByText("备案版会移除 Illustrator 编辑数据，保留原稿。")).toBeVisible();
+  await row.getByRole("button", { name: "生成备案版 PDF" }).click();
+  await expect(row.getByRole("cell", { name: /^6\.35 MB 节省/ })).toBeVisible();
+  await expect(row.getByRole("link", { name: "下载备案版" })).toHaveAttribute("href", `/api/compressions/${id}/files/file-asset2`);
+  expect(requests).toEqual([
+    { expected_revision: 1, file_ids: ["asset2"], mode: "check_filing" },
+    { expected_revision: 2, file_ids: ["asset2"], mode: "filing" },
+  ]);
+});
+
 test("净版七标签显示关闭未确认，并复用一次请求", async ({ page, syntheticApi }) => {
   const job = completedMockup(id, "净版展开合成盒"); job.files = [];
   Object.assign(job, { unfolded_print: { status: "unavailable" }, print_faces_zip: { status: "incomplete", reason: "faces_incomplete" } });
