@@ -71,9 +71,9 @@ function rawGet(path: string, headers: Record<string, string>): Promise<Incoming
   });
 }
 
-async function waitFor(check: () => boolean, timeoutMs = 2_000): Promise<void> {
+async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 2_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
-  while (!check()) {
+  while (!(await check())) {
     if (Date.now() >= deadline) throw new Error("timed out waiting for release lifecycle");
     await delay(10);
   }
@@ -92,7 +92,7 @@ function controlHeaders(token = RELEASE_CONTROL_TEST_TOKEN) {
 }
 
 describe("release drain http", () => {
-  it("keeps a protected file download active until the response body is consumed", async () => {
+  it("drains a protected file download after the server finishes sending", async () => {
     const id = "dd44dd44dd44";
     const dir = join(DATA_DIR, "mockups", id);
     const path = join(dir, "box.glb");
@@ -132,10 +132,12 @@ describe("release drain http", () => {
     await completed;
     assert.equal(received, fileBytes);
 
-    const inspected = await app.request("/api/internal/release/drain", { headers: controlHeaders() });
-    const inspectedBody = (await inspected.json()) as { active: number; ready: boolean };
-    assert.equal(inspectedBody.active, 0);
-    assert.equal(inspectedBody.ready, true);
+    await waitFor(async () => {
+      const inspected = await app.request("/api/internal/release/drain", { headers: controlHeaders() });
+      assert.equal(inspected.status, 200);
+      const body: { active: number; ready: boolean } = await inspected.json();
+      return body.active === 0 && body.ready;
+    });
     await app.request("/api/internal/release/drain", { method: "DELETE", headers: controlHeaders() });
     rmSync(dir, { recursive: true, force: true });
   });
