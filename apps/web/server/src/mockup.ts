@@ -264,7 +264,7 @@ const MAX_STRUCTURE_INPUT_PREVIEW_POINTS = 20_000;
 const MAX_STRUCTURE_INPUT_PREVIEW_PATHS_PER_LAYER = 512;
 const MAX_STRUCTURE_INPUT_PREVIEW_POINTS_PER_PATH = 256;
 const MAX_STRUCTURE_INPUT_PREVIEW_RAW_LAYERS = MAX_STRUCTURE_INPUT_CANDIDATES * 2;
-const MAX_STRUCTURE_RESOLUTION_BYTES = 25 * 1024 * 1024;
+const MAX_STRUCTURE_ARTIFACT_BYTES = 25 * 1024 * 1024;
 // A tessellated outline can use the resolver's full 20,000-edge linework budget.
 const MAX_FLAT_POUCH_POINTS = 20_001;
 const STRUCTURE_PAGE_TOLERANCE_MM = 0.25;
@@ -751,16 +751,20 @@ type StructureResolution = {
 };
 
 function readStructureResolution(job: MockupJob, path = job.structure_resolution_path): StructureResolution | undefined {
+  return readStructureArtifact(job, path);
+}
+
+function readStructureArtifact(job: MockupJob, path: string | undefined): Record<string, unknown> | undefined {
   const contained = mockupContainedRegularPath(job.id, path);
   if (!contained) return undefined;
   try {
     const stat = statSync(contained);
-    if (!stat.isFile() || stat.size > MAX_STRUCTURE_RESOLUTION_BYTES) return undefined;
+    if (!stat.isFile() || stat.size > MAX_STRUCTURE_ARTIFACT_BYTES) return undefined;
     const contents = readFileSync(contained);
-    if (contents.byteLength > MAX_STRUCTURE_RESOLUTION_BYTES) return undefined;
-    const resolution = JSON.parse(contents.toString("utf8"));
-    return resolution && typeof resolution === "object" && !Array.isArray(resolution)
-      ? resolution as StructureResolution
+    if (contents.byteLength > MAX_STRUCTURE_ARTIFACT_BYTES) return undefined;
+    const value: unknown = JSON.parse(contents.toString("utf8"));
+    return value && typeof value === "object" && !Array.isArray(value)
+      ? value as Record<string, unknown>
       : undefined;
   } catch {
     return undefined;
@@ -1211,6 +1215,30 @@ type StructureSourceScan =
   | { state: "available"; sourceHash: string }
   | { state: "attempted" | "unavailable" };
 
+function canRescanLegacyKnifeExport(
+  job: MockupJob,
+  resolution: StructureResolution | undefined,
+  sourceHash: string,
+): boolean {
+  if (job.structure_code !== "structure_limit_exceeded" || job.structure_input_selection_ids !== undefined || resolution?.structure) {
+    return false;
+  }
+  const candidates = normalizeStructureInputCandidates(resolution?.input_candidates, sourceHash);
+  const knifeLayers = candidates?.proposal_layers.filter(({ name }) => name === "刀版" || name === "刀线");
+  if (knifeLayers?.length !== 1) return false;
+  // The legacy decoder rejected the graph before writing a canonical structure.
+  const sidecar = readStructureArtifact(job, job.structure_sidecar_path);
+  if (sidecar?.schema !== "packaging-structure/1") return false;
+  const { source, validation } = sidecar;
+  return !!source && typeof source === "object"
+    && "adapter" in source && source.adapter === "illustrator-stroke-proposal/1"
+    && "adapter_version" in source && source.adapter_version === "1.1.0"
+    && "sha256" in source && source.sha256 === sourceHash
+    && !!validation && typeof validation === "object"
+    && "errors" in validation && Array.isArray(validation.errors)
+    && validation.errors.includes("structure_limit_exceeded");
+}
+
 function structureSourceScan(job: MockupJob, resolution: StructureResolution | undefined): StructureSourceScan | undefined {
   if (!waitingForStructureInput(job) || resolution?.topology?.net_proposals?.length || resolution?.status === "ready" || resolution?.flat_pouch) {
     return undefined;
@@ -1223,10 +1251,11 @@ function structureSourceScan(job: MockupJob, resolution: StructureResolution | u
     }
     return { state: "attempted" };
   }
-  if (!sourceHash || resolution?.structure?.source?.sha256 !== sourceHash) return undefined;
-  if (!job.structure_code || !structureSourceRecoveryCodes.has(job.structure_code) || !isStructureInputCandidateIds(selected)) {
-    return undefined;
-  }
+  if (!sourceHash) return undefined;
+  const recoverableSelection = resolution?.structure?.source?.sha256 === sourceHash
+    && !!job.structure_code && structureSourceRecoveryCodes.has(job.structure_code)
+    && isStructureInputCandidateIds(selected);
+  if (!recoverableSelection && !canRescanLegacyKnifeExport(job, resolution, sourceHash)) return undefined;
   if (!structureSourceFileMatches(job, sourceHash)) return { state: "unavailable" };
   return { state: "available", sourceHash };
 }

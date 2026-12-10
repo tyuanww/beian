@@ -252,11 +252,8 @@ function configuredProposalLayer(item, config) {
     }
     for (var index = 0; index < config.proposal_layers.length; index += 1) {
         if (layerName === String(config.proposal_layers[index] || "")) {
-            // Factory knife layers may be filled spot-color cuts. Other
-            // selected layers stay stroke-only so converted text is not
-            // exported as structure. This is still only a proposal.
             if (isFactoryKnifeLayerName(layerName)) {
-                return true;
+                return item.stroked || item.filled;
             }
             return item.stroked && !item.filled;
         }
@@ -341,6 +338,7 @@ function proposalPreviewPath(item, artboardLeft, artboardTop) {
     }
 }
 
+var MAX_STRUCTURE_PATHS = 5000;
 var MAX_PROPOSAL_PREVIEW_PATHS = 5000;
 var MAX_PROPOSAL_PREVIEW_POINTS = 20000;
 var MAX_PROPOSAL_PREVIEW_PATHS_PER_LAYER = 512;
@@ -378,12 +376,11 @@ function recordProposalLayerCandidate(candidates, layerKeys, item, artboardLeft,
     if (!item.layer) {
         return false;
     }
-    var candidateLayerName = String(item.layer.name || "");
-    if (isPrintOrProcessPlateLayerName(candidateLayerName) ||
-        (!isFactoryKnifeLayerName(candidateLayerName) && (!item.stroked || item.filled))) {
+    var layerName = String(item.layer.name || "");
+    if (isPrintOrProcessPlateLayerName(layerName) ||
+        (item.filled ? !isFactoryKnifeLayerName(layerName) : !item.stroked)) {
         return false;
     }
-    var layerName = String(item.layer.name || "");
     var layerKey = proposalLayerKey(item.layer);
     if (layerName.length === 0 || layerKey === null) {
         return false;
@@ -1810,16 +1807,29 @@ try {
     var proposalPreviewBudget = {paths: 0, points: 0};
     var platePreviewBudget = {paths: 0, points: 0};
     var remainderItems = [];
+    var factoryPathsByLayer = {};
     var hasExplicitProposalLayers = Boolean(config.proposal_layers && config.proposal_layers.length);
     if (!config.proposal_layers || config.proposal_layers.length < 1) {
-        var earlyKnife = uniqueFactoryKnifeLayerName(result.layers);
-        if (earlyKnife !== null) {
-            config.proposal_layers = [earlyKnife];
+        var defaultKnife = uniqueFactoryKnifeLayerName(result.layers);
+        if (defaultKnife !== null) {
+            config.proposal_layers = [defaultKnife];
         }
     }
     var inventoryPathIndex = 0;
     var remainderLayerName = "";
     var remainderLayerCount = 0;
+    function recordInventoryProposal(item) {
+        if (recordProposalLayerCandidate(
+            result.proposal_layer_candidates,
+            proposalLayerKeys,
+            item,
+            artboard[0],
+            artboard[1],
+            proposalPreviewBudget
+        )) {
+            result.proposal_layer_candidates_truncated = true;
+        }
+    }
     function visitInventoryItem(item) {
         var pathIndex = inventoryPathIndex;
         inventoryPathIndex += 1;
@@ -1839,35 +1849,44 @@ try {
         if (type && type !== "PathItem") {
             return;
         }
-        if (configuredProposalLayer(item, config)) {
-            proposalRecords.push({item: item, pathIndex: pathIndex, assignment: "crease"});
-            if (recordProposalLayerCandidate(
-                result.proposal_layer_candidates,
-                proposalLayerKeys,
-                item,
-                artboard[0],
-                artboard[1],
-                proposalPreviewBudget
-            )) {
-                result.proposal_layer_candidates_truncated = true;
+        var factoryPaths = null;
+        if (isFactoryKnifeLayerName(layerName)) {
+            if (item.guides || (!item.stroked && !item.filled)) {
+                return;
             }
-            if (
-                result.proposal_layer_candidates_truncated ||
-                proposalPreviewBudget.paths >= MAX_PROPOSAL_PREVIEW_PATHS
-            ) {
+            var factoryKey = proposalLayerKey(item.layer) || layerName;
+            factoryPaths = factoryPathsByLayer[factoryKey];
+            if (!factoryPaths) {
+                factoryPaths = {
+                    fills: [],
+                    selected: configuredProposalLayer(item, config),
+                    hasStroke: false,
+                    hasArtwork: false
+                };
+                factoryPathsByLayer[factoryKey] = factoryPaths;
+            }
+            if (item.filled) {
+                // Legacy fill-only knife boards still need a proposal. Defer
+                // fills until we know this layer does not have outlined cuts.
+                if (!factoryPaths.hasArtwork && !item.hidden && item.opacity !== 0) {
+                    factoryPaths.hasArtwork = true;
+                }
+                var fillLimit = factoryPaths.selected ? MAX_STRUCTURE_PATHS : MAX_PROPOSAL_PREVIEW_PATHS_PER_LAYER;
+                if (!factoryPaths.hasStroke && factoryPaths.fills.length <= fillLimit) {
+                    factoryPaths.fills.push({item: item, pathIndex: pathIndex, assignment: "crease"});
+                }
+                return;
+            }
+            factoryPaths.hasStroke = true;
+            factoryPaths.fills.length = 0;
+        }
+        recordInventoryProposal(item);
+        if (factoryPaths ? factoryPaths.selected : configuredProposalLayer(item, config)) {
+            proposalRecords.push({item: item, pathIndex: pathIndex, assignment: "crease", factoryPaths: factoryPaths});
+            if (proposalRecords.length > MAX_STRUCTURE_PATHS) {
                 return false;
             }
             return;
-        }
-        if (recordProposalLayerCandidate(
-            result.proposal_layer_candidates,
-            proposalLayerKeys,
-            item,
-            artboard[0],
-            artboard[1],
-            proposalPreviewBudget
-        )) {
-            result.proposal_layer_candidates_truncated = true;
         }
         if (layerName !== remainderLayerName) {
             remainderLayerName = layerName;
@@ -1886,28 +1905,17 @@ try {
             visitInventoryItem(documentRef.pathItems[pathIndex]);
         }
     }
-    if (
-        explicitRecords.length === 0 &&
-        proposalRecords.length === 0 &&
-        (!config.proposal_layers || config.proposal_layers.length < 1)
-    ) {
-        var defaultKnife = uniqueFactoryKnifeLayerName(result.layers);
-        if (defaultKnife !== null) {
-            config.proposal_layers = [defaultKnife];
-            var keptRemainder = [];
-            var remIndex;
-            for (remIndex = 0; remIndex < remainderItems.length; remIndex += 1) {
-                if (configuredProposalLayer(remainderItems[remIndex].item, config)) {
-                    proposalRecords.push({
-                        item: remainderItems[remIndex].item,
-                        pathIndex: remainderItems[remIndex].pathIndex,
-                        assignment: "crease"
-                    });
-                } else {
-                    keptRemainder.push(remainderItems[remIndex]);
+    if (explicitRecords.length === 0) {
+        for (var fillLayerKey in factoryPathsByLayer) {
+            var factoryLayerPaths = factoryPathsByLayer[fillLayerKey];
+            var records = factoryLayerPaths.fills;
+            for (var fillIndex = 0; fillIndex < records.length; fillIndex += 1) {
+                var fill = records[fillIndex];
+                recordInventoryProposal(fill.item);
+                if (factoryLayerPaths.selected) {
+                    proposalRecords.push(fill);
                 }
             }
-            remainderItems = keptRemainder;
         }
     }
     for (var plateIndex = 0; plateIndex < remainderItems.length; plateIndex += 1) {
@@ -1938,10 +1946,10 @@ try {
     var proposalMode = explicitRecords.length === 0 && proposalRecords.length > 0;
     if (proposalMode) {
         structure.source.adapter = "illustrator-stroke-proposal/1";
-        structure.source.adapter_version = "1.1.0";
+        structure.source.adapter_version = "1.2.0";
         uniquePush(structure.validation.errors, "structure_proposal_requires_confirmation");
     }
-    if (chosenRecords.length > 5000) {
+    if (chosenRecords.length > MAX_STRUCTURE_PATHS) {
         uniquePush(structure.validation.errors, "structure_limit_exceeded");
     }
     for (var recordIndex = 0; recordIndex < chosenRecords.length && !hasFatalStructureError(structure.validation.errors); recordIndex += 1) {
@@ -1951,7 +1959,7 @@ try {
         if (record.assignment === "ignore") {
             continue;
         }
-        result.semantic_edge_count += exportSemanticPath(
+        var edgeCount = exportSemanticPath(
             record.item,
             record.pathIndex,
             record.assignment,
@@ -1960,6 +1968,10 @@ try {
             artboard[0],
             artboard[1]
         );
+        result.semantic_edge_count += edgeCount;
+        if (edgeCount > 0 && record.factoryPaths) {
+            record.factoryPaths.hasExportedStroke = true;
+        }
     }
     result.proposal_mode = proposalMode;
     result.proposal_path_count = proposalRecords.length;
@@ -1981,9 +1993,41 @@ try {
     writeJobProgress(config, "saving_full_pdf");
     appendUtf8(debugPath, "v2 02 saving full pdf");
     savePdf(documentRef, config.full_pdf);
-    withConfiguredPrintLayers(documentRef, config.print_layers, function () {
+    var printLayers = config.print_layers;
+    var mixedKnifeArtwork = false;
+    if (proposalMode && !hasFatalStructureError(structure.validation.errors) &&
+        printLayers instanceof Array && printLayers.length === 1 && printLayers[0] === "印刷" &&
+        containsExactLayerName(result.layers, "印刷")) {
+        var printKnife = uniqueFactoryKnifeLayerName(result.layers);
+        if (isFactoryKnifeLayerName(printKnife)) {
+            for (var printIndex = 0; printIndex < documentRef.layers.length; printIndex += 1) {
+                var knifeLayer = documentRef.layers[printIndex];
+                if (knifeLayer.name !== printKnife || !knifeLayer.visible ||
+                    (knifeLayer.layers && knifeLayer.layers.length > 0)) {
+                    continue;
+                }
+                var layerPaths = factoryPathsByLayer[proposalLayerKey(knifeLayer) || printKnife];
+                if (layerPaths && layerPaths.hasExportedStroke && layerPaths.hasArtwork) {
+                    // Reveal the original layer in place to preserve z-order.
+                    // The same structural strokes are removed from the PDF below.
+                    printLayers = printLayers.concat(printKnife);
+                    mixedKnifeArtwork = true;
+                    break;
+                }
+            }
+        }
+    }
+    withConfiguredPrintLayers(documentRef, printLayers, function () {
         // Illustrator can refuse object edits on layers already excluded from the PDF.
-        withHiddenSemanticItems(semanticItemsOnVisibleLayers(semanticItems), function () {
+        var visibleSemanticItems = semanticItemsOnVisibleLayers(semanticItems);
+        withHiddenSemanticItems(visibleSemanticItems, function () {
+            if (mixedKnifeArtwork) {
+                for (var pathIndex = 0; pathIndex < visibleSemanticItems.length; pathIndex += 1) {
+                    if (visibleSemanticItems[pathIndex].hidden !== true) {
+                        throw new Error("Cannot hide semantic object path:" + pathIndex + " hidden state did not change");
+                    }
+                }
+            }
             writeJobProgress(config, "saving_artwork_pdf");
             appendUtf8(debugPath, "v2 03 saving isolated artwork pdf");
             savePdf(documentRef, config.print_pdf);

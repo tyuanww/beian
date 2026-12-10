@@ -980,6 +980,119 @@ describe("mockup structure input http", () => {
     }
   });
 
+  it("rescans the bound original after a legacy default knife export exceeds its budget", async () => {
+    const { setJobsTestHooks, resetJobsTestHooks } = await import("./jobs.js");
+    const id = "feed7000bee4";
+    const { candidateId, dir } = seedStructureInputJob(id, "ou_factory_knife_owner", ["刀版"]);
+    const previous = readMockupFromDisk(id);
+    assert.ok(previous?.source_path && previous.structure_resolution_path);
+    const sourcePath = previous.source_path;
+    const resolutionPath = previous.structure_resolution_path;
+    const startedAt = "2026-12-10T09:00:00.000Z";
+    const sidecar = join(dir, "structure.json");
+    writeFileSync(resolutionPath, JSON.stringify({
+      status: "review_required",
+      cache_hit: false,
+      code: "structure_limit_exceeded",
+      input_candidates: {
+        schema: "packaging-structure-input-candidates/2",
+        source_sha256: STRUCTURE_TEST_SHA,
+        proposal_layers: [{ id: candidateId, name: "刀版", stroke_only_path_count: 3367 }],
+        truncated: false,
+      },
+    }));
+    const raw = {
+      schema: "packaging-structure/1",
+      source: { adapter: "illustrator-stroke-proposal/1", adapter_version: "1.1.0", sha256: STRUCTURE_TEST_SHA },
+      validation: {
+        status: "review_required",
+        errors: ["structure_proposal_requires_confirmation", "structure_limit_exceeded", "structure_face_mapping_incomplete"],
+      },
+    };
+    saveMockup({
+      ...previous,
+      job_started_at: startedAt,
+      structure_code: "structure_limit_exceeded",
+      structure_sidecar_path: sidecar,
+    });
+    const admin = issueSessionForTest("管理员", "admin", "ou_factory_knife_admin");
+    const reviewer = issueSessionForTest("审稿", "reviewer", "ou_factory_knife_reviewer");
+    const request = { mode: "source", retry_started_at: startedAt };
+    const submit = (payload = request, token = admin.token) => app.request(`/api/mockups/${id}/structure/input`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const detail = async (token = admin.token) => (await app.request(`/api/mockups/${id}`, {
+      headers: { authorization: `Bearer ${token}` },
+    })).json();
+    const gate = pendingWorkerStop();
+    let starts = 0;
+    let retryProduct: unknown;
+    setJobsTestHooks({
+      runStructure: async (manifest) => {
+        starts += 1;
+        retryProduct = JSON.parse(readFileSync(manifest, "utf8")).products[0];
+        await gate.wait();
+        return {
+          code: 3,
+          stdout: "",
+          timedOut: false,
+          stderr: JSON.stringify({
+            kind: "structure_resolution",
+            structure_status: "review_required",
+            code: "structure_limit_exceeded",
+            resolution_path: resolutionPath,
+            details: { source_sha256: STRUCTURE_TEST_SHA, structure_sidecar: sidecar },
+          }),
+        };
+      },
+    });
+    try {
+      writeFileSync(sidecar, JSON.stringify({ ...raw, source: { ...raw.source, adapter_version: "1.2.0" } }));
+      assert.equal((await detail()).structure_input?.source_scan, undefined);
+      assert.equal((await submit()).status, 409);
+      writeFileSync(sidecar, JSON.stringify({ ...raw, source: { ...raw.source, sha256: "0".repeat(64) } }));
+      assert.equal((await detail()).structure_input?.source_scan, undefined);
+      assert.equal((await submit()).status, 409);
+      writeFileSync(sidecar, JSON.stringify(raw));
+      assert.equal((await detail()).structure_input?.source_scan, "available");
+      assert.equal((await detail(reviewer.token)).structure_input, undefined);
+      assert.equal((await submit(request, reviewer.token)).status, 403);
+      assert.equal((await submit({ ...request, retry_started_at: "stale" })).status, 409);
+
+      for (const missing of [false, true]) {
+        if (missing) rmSync(sourcePath);
+        else writeFileSync(sourcePath, "Changed artwork");
+        assert.equal((await detail()).structure_input?.source_scan, "unavailable");
+        const unavailable = await submit();
+        assert.equal(unavailable.status, 409);
+        assert.equal((await unavailable.json()).code, "packaging_structure_source_unavailable");
+      }
+      writeFileSync(sourcePath, STRUCTURE_TEST_SOURCE);
+      const accepted = await submit();
+      assert.equal(accepted.status, 200);
+      assert.equal((await accepted.json()).id, id);
+      assert.equal((await submit()).status, 200);
+      assert.equal(starts, 1);
+      assert.deepEqual(retryProduct, {
+        code: id.slice(0, 8),
+        source_ai: sourcePath,
+        structure_engine: "v2",
+        structure_source_rescan_sha256: STRUCTURE_TEST_SHA,
+      });
+      gate.stop();
+      const held = await waitMockup(id, true);
+      assert.equal((await detail()).structure_input?.source_scan, "attempted");
+      assert.equal((await submit({ ...request, retry_started_at: held.job_started_at ?? "" })).status, 409);
+      assert.equal(starts, 1);
+    } finally {
+      gate.stop();
+      await waitMockup(id, true);
+      resetJobsTestHooks();
+    }
+  });
+
   for (const autoConfirm of [true, false]) {
     const label = autoConfirm ? "automatic confirmation" : "prepared output";
     it("retires structure input replays when " + label + " reaches Blender", async () => {

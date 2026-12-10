@@ -538,6 +538,37 @@ test("原稿缺失或变化时请用户重新上传，保留图层及稿件预�
   expect(syntheticApi.calls.filter((call) => call.method === "POST" && call.path === postPath)).toHaveLength(1);
 });
 
+test("旧单刀版超限时可同单按原稿重新识别", async ({ page, syntheticApi }) => {
+  const id = "abcdef123476";
+  const startedAt = "2026-12-10T09:07:52.682Z";
+  syntheticApi.mockups.push({
+    id,
+    title: "旧单刀版超限",
+    status: "review_required",
+    job_status: "waiting_input",
+    job_started_at: startedAt,
+    structure_status: "review_required",
+    structure_code: "structure_limit_exceeded",
+    structure_input: {
+      schema: "packaging-structure-input-candidates/2",
+      proposal_layers: [],
+      selected_ids: [],
+      source_scan: "available",
+      truncated: false,
+    },
+    files: [],
+  });
+  await page.goto(`/mockup/${id}`);
+  await expect(page.getByText("刀版候选超出结构上限。可以用这单的原稿重新识别。")).toBeVisible();
+  await expect(page.getByRole("checkbox")).toHaveCount(0);
+  await page.getByRole("button", { name: "按原稿重新识别", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "排队中" })).toBeVisible();
+  await expect(page).toHaveURL(new RegExp(`/mockup/${id}$`));
+  expect(syntheticApi.calls.filter(
+    (call) => call.method === "POST" && call.path === `/api/mockups/${id}/structure/input`,
+  ).map((call) => call.body)).toEqual([{ mode: "source", retry_started_at: startedAt }]);
+});
+
 test("按原稿仍无法验证结构时保留人工选层，刷新也不自动提交默认刀版", async ({ page, syntheticApi }) => {
   const id = "abcdef123475";
   const cutId = "proposal-layer-1111111111111111";

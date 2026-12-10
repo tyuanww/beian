@@ -239,6 +239,7 @@ export function StructureConfirmPanel({ job, canConfirmStructure, canAdmin = fal
     let layerTitle = "请选择刀版或刀线所在图层";
     if (sourceUnavailable) layerTitle = "原稿不可用";
     else if (sourceScan === "attempted") layerTitle = "原稿结构仍未通过验证";
+    else if (sourceScan === "available" && job.structure_code === "structure_limit_exceeded") layerTitle = "刀版候选超限";
     else if (!candidateCount) layerTitle = "这份稿没有可选的结构层";
     else if (hadSelection) layerTitle = "这组线无法出图";
 
