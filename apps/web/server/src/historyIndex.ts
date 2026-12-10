@@ -14,6 +14,15 @@ import {
 import { basename, dirname, join } from "node:path";
 import { DATA_DIR } from "./config.js";
 import { accountDisplayName } from "./auth.js";
+import {
+  isMockupDisplayStatus,
+  isMockupRecordStatus,
+  MOCKUP_RECORD_STATUSES,
+  PUBLIC_JOB_STAGE,
+  type MockupDisplayProgress,
+  type MockupDisplayStatus,
+} from "./jobDisplayStatus.js";
+import { displayStatusForMockup, readMockupFromDisk, type MockupJob } from "./mockup.js";
 
 /**
  * 统一历史只读摘要。权威记录仍在审稿/打样/上传/压缩目录。
@@ -41,7 +50,7 @@ type Phase = (typeof PHASES)[number];
 
 const STATUS: Record<HistoryType, readonly string[]> = {
   review: ["comparing", "compare_failed", "pending_review", "in_review", "completed"],
-  mockup: ["queued", "running", "review_required", "unsupported", "done", "failed"],
+  mockup: MOCKUP_RECORD_STATUSES,
   upload: ["ready", "uploading"],
   compression: ["queued", "running", "done", "partial", "failed"],
 };
@@ -83,6 +92,8 @@ type Stored = {
   expires_at: string | null;
   has_unmet_target?: boolean;
   complete_kind?: string | null;
+  display_status?: MockupDisplayStatus;
+  job_progress?: MockupDisplayProgress | null;
 };
 
 type OverlayOp =
@@ -90,7 +101,7 @@ type OverlayOp =
   | { op: "delete"; type: HistoryType; id: string };
 
 type Doc = {
-  schema_version: 1;
+  schema_version: 2;
   trusted: boolean;
   records: Stored[];
   overlay: OverlayOp[];
@@ -110,6 +121,8 @@ type HistoryItem = {
   names: string[];
   matched_names: string[];
   visibility: HistoryVisibility;
+  display_status?: MockupDisplayStatus;
+  job_progress?: MockupDisplayProgress;
   /** 仅 review：signed / rework；未完成或旧任务为 null。 */
   complete_kind?: string | null;
 };
@@ -128,6 +141,7 @@ type Filter = {
   q: string;
   type: HistoryType | "";
   status: string;
+  displayOnly: boolean;
   creator: string;
   date_from: string;
   date_to: string;
@@ -186,22 +200,7 @@ function asObject(value: unknown): Record<string, unknown> | null {
   return value as Record<string, unknown>;
 }
 
-function storedFromParts(input: {
-  id: string;
-  type: HistoryType;
-  title: string;
-  product_name: string;
-  status: string;
-  created_at: string;
-  creator_id: string;
-  creator_name: string;
-  names: string[];
-  visibility: HistoryVisibility;
-  access_owner: string;
-  expires_at: string | null;
-  has_unmet_target?: boolean;
-  complete_kind?: string | null;
-}): Stored | null {
+function storedFromParts(input: Stored): Stored | null {
   if (!TID.test(input.id) || !ISO.test(input.created_at)) return null;
   if (!STATUS[input.type].includes(input.status)) return null;
   if (input.expires_at !== null && !ISO.test(input.expires_at)) return null;
@@ -216,6 +215,7 @@ function storedFromParts(input: {
     creator_id: cleanText(input.creator_id, 120),
     creator_name: cleanText(input.creator_name, 120),
     names: input.names.slice(0, NAME_LIMIT),
+    ...(input.type === "mockup" ? { display_status: input.display_status, job_progress: input.job_progress } : {}),
     visibility: input.visibility,
     access_owner: cleanText(input.access_owner, 120),
     expires_at: input.expires_at,
@@ -229,8 +229,10 @@ function parseStored(value: unknown): Stored | null {
   if (!raw || typeof raw.type !== "string" || !isHistoryType(raw.type)) return null;
   // Old compression summaries cannot answer the virtual filter; rebuild in bounded passes.
   if (raw.type === "compression" && typeof raw.has_unmet_target !== "boolean") return null;
-  // Old review summaries lack complete_kind; rebuild in bounded passes like compression.
+  // Rebuild summaries that lack fields needed to classify jobs or show their progress.
   if (raw.type === "review" && !("complete_kind" in raw)) return null;
+  if (raw.type === "mockup" && (!isMockupDisplayStatus(raw.display_status)
+    || !("job_progress" in raw))) return null;
   if (typeof raw.id !== "string" || typeof raw.status !== "string" || typeof raw.created_at !== "string") return null;
   if (!Array.isArray(raw.names) || raw.visibility !== "owner" && raw.visibility !== "team" && raw.visibility !== "upload_owner") {
     return null;
@@ -250,6 +252,8 @@ function parseStored(value: unknown): Stored | null {
     expires_at: raw.expires_at === null ? null : typeof raw.expires_at === "string" ? raw.expires_at : "bad",
     has_unmet_target: raw.has_unmet_target === true,
     complete_kind: typeof raw.complete_kind === "string" ? raw.complete_kind : null,
+    display_status: raw.type === "mockup" && isMockupDisplayStatus(raw.display_status) ? raw.display_status : undefined,
+    job_progress: raw.type === "mockup" ? parseProgress(raw.job_progress) : undefined,
   });
 }
 
@@ -259,7 +263,7 @@ export function cleanCompleteKind(value: unknown): string | null {
 
 function parseDoc(value: unknown): Doc | null {
   const raw = asObject(value);
-  if (!raw || raw.schema_version !== 1 || typeof raw.trusted !== "boolean" || !Array.isArray(raw.records) || !Array.isArray(raw.overlay)) {
+  if (!raw || raw.schema_version !== 2 || typeof raw.trusted !== "boolean" || !Array.isArray(raw.records) || !Array.isArray(raw.overlay)) {
     return null;
   }
   const records: Stored[] = [];
@@ -295,11 +299,11 @@ function parseDoc(value: unknown): Doc | null {
   if (raw.trusted) {
     if (scan || overlay.length) return null;
   } else if (!scan) return null;
-  return { schema_version: 1, trusted: raw.trusted, records, overlay, scan };
+  return { schema_version: 2, trusted: raw.trusted, records, overlay, scan };
 }
 
 function emptyDoc(): Doc {
-  return { schema_version: 1, trusted: false, records: [], overlay: [], scan: { phase: "review", cursor: "" } };
+  return { schema_version: 2, trusted: false, records: [], overlay: [], scan: { phase: "review", cursor: "" } };
 }
 
 function discardIndex(): void {
@@ -394,6 +398,27 @@ function fileNames(files: unknown): string[] {
   return collectNames(files.map((file) => asObject(file)?.name));
 }
 
+const PUBLIC_STAGE_LABELS = new Set(Object.values(PUBLIC_JOB_STAGE));
+
+function parseProgress(value: unknown): MockupDisplayProgress | null {
+  const fields = asObject(value);
+  if (!fields) return null;
+  const { job_status, job_stage_label, job_eta_s } = fields;
+  const kind = "mockup";
+  if (job_status !== "queued" && job_status !== "running") return null;
+  if (job_status === "queued") return { kind, job_status };
+  const label = typeof job_stage_label === "string" && PUBLIC_STAGE_LABELS.has(job_stage_label) ? job_stage_label : undefined;
+  const eta = typeof job_eta_s === "number" && Number.isFinite(job_eta_s) && job_eta_s > 0 ? job_eta_s : undefined;
+  return { kind, job_status, job_stage_label: label, job_eta_s: eta };
+}
+
+function projectProgress(raw: Record<string, unknown>, status: unknown): MockupDisplayProgress | null {
+  const stage = raw.job_stage;
+  const label = typeof stage === "string" && Object.hasOwn(PUBLIC_JOB_STAGE, stage)
+    ? PUBLIC_JOB_STAGE[stage] : raw.job_stage_label;
+  return parseProgress({ job_status: status, job_stage_label: label, job_eta_s: raw.job_eta_s });
+}
+
 function projectReview(raw: Record<string, unknown>, id: string): Stored | null {
   if (raw.id !== id || typeof raw.created_at !== "string" || typeof raw.status !== "string") return null;
   const access = typeof raw.owner === "string" ? raw.owner : "";
@@ -415,9 +440,13 @@ function projectReview(raw: Record<string, unknown>, id: string): Stored | null 
   });
 }
 
-function projectMockup(raw: Record<string, unknown>, id: string): Stored | null {
-  if (raw.id !== id || typeof raw.created_at !== "string" || typeof raw.status !== "string") return null;
+function projectMockup(raw: MockupJob): Stored | null {
+  const id = raw.id;
+  if (typeof raw.created_at !== "string" || !isMockupRecordStatus(raw.status)) return null;
   const owner = typeof raw.owner === "string" ? raw.owner : "";
+  const displayStatus = displayStatusForMockup(raw);
+  const progress = projectProgress(raw, displayStatus === "mockup_queued" ? "queued" :
+    displayStatus === "mockup_recognizing" || displayStatus === "mockup_generating" ? "running" : undefined);
   const names = collectNames([
     ...fileNames(raw.files),
     baseName(raw.source_path),
@@ -435,6 +464,8 @@ function projectMockup(raw: Record<string, unknown>, id: string): Stored | null 
     visibility: "team",
     access_owner: owner,
     expires_at: null,
+    display_status: displayStatus,
+    job_progress: progress,
   });
 }
 
@@ -513,8 +544,8 @@ function projectPhase(phase: Phase, id: string): Stored | null {
     return raw ? projectReview(raw, id) : null;
   }
   if (phase === "mockup") {
-    const raw = readJson(join(DATA_DIR, "mockups", id, "job.json"));
-    return raw ? projectMockup(raw, id) : null;
+    const job = readMockupFromDisk(id);
+    return job ? projectMockup(job) : null;
   }
   if (phase === "upload_receipt") {
     const raw = readJson(join(DATA_DIR, "uploads", "receipts", `${id}.json`));
@@ -618,17 +649,8 @@ export function noteHistoryReview(task: {
   if (record) upsertRecord(record);
 }
 
-export function noteHistoryMockup(job: {
-  id: string;
-  title?: string;
-  status?: string;
-  created_at?: string;
-  owner?: string;
-  created_by?: string;
-  files?: { name?: string }[];
-  source_path?: string;
-}): void {
-  const record = projectMockup(job as unknown as Record<string, unknown>, job.id);
+export function noteHistoryMockup(job: MockupJob): void {
+  const record = projectMockup(job);
   if (record) upsertRecord(record);
 }
 
@@ -724,11 +746,14 @@ function one(values: string[] | undefined): string | undefined {
 }
 
 function parseFilter(queries: Record<string, string[]>): Filter {
-  const allowed = new Set(["q", "type", "status", "creator", "date_from", "date_to", "tz", "cursor", "limit"]);
+  const allowed = new Set(["q", "type", "status", "display_status", "creator", "date_from", "date_to", "tz", "cursor", "limit"]);
   if (Object.keys(queries).some((key) => !allowed.has(key))) throw historyProblem("history_query_invalid");
   const q = one(queries.q) ?? "";
   const typeRaw = one(queries.type) ?? "";
-  const status = one(queries.status) ?? "";
+  const displayStatus = one(queries.display_status);
+  const rawStatus = one(queries.status);
+  if (displayStatus !== undefined && rawStatus !== undefined) throw historyProblem("history_query_invalid");
+  const status = displayStatus ?? rawStatus ?? "";
   const creator = one(queries.creator) ?? "";
   const dateFrom = one(queries.date_from) ?? "";
   const dateTo = one(queries.date_to) ?? "";
@@ -738,9 +763,12 @@ function parseFilter(queries: Record<string, string[]>): Filter {
   if (q.length > MAX_QUERY || creator.length > 120) throw historyProblem("history_query_invalid");
   if (typeRaw && !isHistoryType(typeRaw)) throw historyProblem("history_query_invalid");
   if (status) {
-    const vocab = typeRaw ? STATUS[typeRaw as HistoryType] : Object.values(STATUS).flat();
+    const recordStatus = Object.entries(STATUS).some(([kind, values]) =>
+      (!typeRaw || typeRaw === kind) && (displayStatus === undefined || kind !== "mockup") && values.includes(status),
+    );
     const virtual = status === "unmet_target" && (!typeRaw || typeRaw === "compression");
-    if (!virtual && !vocab.includes(status)) throw historyProblem("history_query_invalid");
+    const mockupDisplay = isMockupDisplayStatus(status) && (!typeRaw || typeRaw === "mockup");
+    if (!virtual && !mockupDisplay && !recordStatus) throw historyProblem("history_query_invalid");
   }
   if ((dateFrom || dateTo) && !TZ.test(tz)) throw historyProblem("history_query_invalid");
   if (tz && !TZ.test(tz)) throw historyProblem("history_query_invalid");
@@ -760,6 +788,7 @@ function parseFilter(queries: Record<string, string[]>): Filter {
     q: q.trim(),
     type: typeRaw as HistoryType | "",
     status,
+    displayOnly: displayStatus !== undefined,
     creator,
     date_from: dateFrom,
     date_to: dateTo,
@@ -767,7 +796,6 @@ function parseFilter(queries: Record<string, string[]>): Filter {
     fromMs,
     toMs,
     limit,
-    ...(cursor ? {} : {}),
   };
 }
 
@@ -792,6 +820,11 @@ function scopeOf(viewer: HistoryViewer): string {
   return `${viewer.admin ? "1" : "0"}\u0000${viewer.id}\u0000${viewer.name}`;
 }
 
+// Keep old raw-status cursors usable and bind display-filter cursors to their own result set.
+function cursorStatus(filter: Filter): string {
+  return filter.displayOnly ? `display:${filter.status}` : filter.status;
+}
+
 function decodeCursor(raw: string, filter: Filter, viewer: HistoryViewer): CursorBody {
   let value: unknown;
   try {
@@ -808,7 +841,7 @@ function decodeCursor(raw: string, filter: Filter, viewer: HistoryViewer): Curso
   if (
     cursor.q !== filter.q ||
     cursor.type !== filter.type ||
-    cursor.status !== filter.status ||
+    cursor.status !== cursorStatus(filter) ||
     cursor.creator !== filter.creator ||
     cursor.date_from !== filter.date_from ||
     cursor.date_to !== filter.date_to ||
@@ -834,7 +867,7 @@ function encodeCursor(filter: Filter, viewer: HistoryViewer, bound: string, item
     v: 1,
     q: filter.q,
     type: filter.type,
-    status: filter.status,
+    status: cursorStatus(filter),
     creator: filter.creator,
     date_from: filter.date_from,
     date_to: filter.date_to,
@@ -879,7 +912,9 @@ function matches(record: Stored, filter: Filter, now: number): boolean {
   if (filter.type && record.type !== filter.type) return false;
   if (filter.status === "unmet_target") {
     if (record.type !== "compression" || !record.has_unmet_target) return false;
-  } else if (filter.status && record.status !== filter.status) return false;
+  } else if (filter.status && filter.status !== (record.display_status ?? record.status)) {
+    if (filter.displayOnly || filter.status !== record.status) return false;
+  }
   if (filter.creator && record.creator_id !== filter.creator && record.creator_name !== filter.creator) return false;
   const at = Date.parse(record.created_at);
   if (!Number.isFinite(at)) return false;
@@ -908,7 +943,9 @@ function accountNameLookup(): (id: string) => string | null {
   };
 }
 
-function toItem(record: Stored, needle: string, lookup: (id: string) => string | null): HistoryItem {
+function toItem(
+  record: Stored, needle: string, lookup: (id: string) => string | null, ranks: Map<string, number>,
+): HistoryItem {
   const matched = needle
     ? record.names.filter((name) => name.toLowerCase().includes(needle)).slice(0, MATCHED_NAME_LIMIT)
     : [];
@@ -918,6 +955,9 @@ function toItem(record: Stored, needle: string, lookup: (id: string) => string |
     title: record.title,
     product_name: record.product_name,
     status: record.status,
+    display_status: record.display_status,
+    job_progress: record.job_progress?.job_status === "queued"
+      ? { ...record.job_progress, queue_ahead: ranks.get(record.id) } : record.job_progress ?? undefined,
     created_at: record.created_at,
     creator_id: record.creator_id,
     creator_name: creatorName(record, lookup),
@@ -947,7 +987,8 @@ function answer(doc: Doc, viewer: HistoryViewer, filter: Filter, cursorRaw: stri
   };
   for (const record of matched) {
     facets.type[record.type] += 1;
-    facets.status[record.status] = (facets.status[record.status] || 0) + 1;
+    const status = record.display_status ?? record.status;
+    facets.status[status] = (facets.status[status] || 0) + 1;
     if (record.type === "compression" && record.has_unmet_target) {
       facets.status.unmet_target = (facets.status.unmet_target || 0) + 1;
     }
@@ -956,7 +997,13 @@ function answer(doc: Doc, viewer: HistoryViewer, filter: Filter, cursorRaw: stri
     .filter((record) => (cursor ? afterCursor(record, cursor) : true))
     .sort(newer);
   const lookup = accountNameLookup();
-  const page = rows.slice(0, filter.limit).map((record) => toItem(record, needle, lookup));
+  const pageRows = rows.slice(0, filter.limit);
+  const ranks = new Map<string, number>();
+  if (pageRows.some((record) => record.job_progress?.job_status === "queued")) {
+    const queue = doc.records.filter((record) => record.job_progress?.job_status === "queued").sort((a, b) => newer(b, a));
+    queue.forEach((record, rank) => ranks.set(record.id, rank));
+  }
+  const page = pageRows.map((record) => toItem(record, needle, lookup, ranks));
   const next = rows.length > filter.limit && page.length ? encodeCursor(filter, viewer, bound, page[page.length - 1]) : null;
   return { items: page, next_cursor: next, total: matched.length, facets };
 }

@@ -34,6 +34,18 @@ describe("deskBoard", () => {
     );
     assert.equal(
       deskCardState({
+        id: "mockup",
+        title: "产品",
+        statusText: "生成中",
+        statusColor: "processing",
+        showStatusWithProgress: true,
+        progress: 70,
+        live: "生成盒型 · 大约还要 4 分钟",
+      }),
+      "生成中 · 70% · 生成盒型",
+    );
+    assert.equal(
+      deskCardState({
         id: "2",
         title: "产品",
         statusText: "检查中",

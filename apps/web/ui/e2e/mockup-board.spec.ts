@@ -1,4 +1,4 @@
-import { completedMockup, expect, test, type SyntheticMockup } from "./fixtures";
+import { twoSidedPouchPreview, completedMockup, expect, test, type SyntheticMockup } from "./fixtures";
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
@@ -57,8 +57,8 @@ test("打样台与审稿台共用一行品名状态和底部日期", async ({ pa
   await page.goto("/mockup");
 
   const cases = [
-    ["生成中", running.title, "70% · 生成盒型"],
-    ["生成失败", failed.title, "生成中断"],
+    ["生成中", running.title, "生成中 · 70% · 生成盒型"],
+    ["生成失败", failed.title, "生成失败"],
     ["已完成", done.title, "已完成"],
   ] as const;
   for (const [columnTitle, product, state] of cases) {
@@ -91,11 +91,11 @@ test("打样台轮询真实阶段百分比并可点进打样单", async ({ page,
   await page.goto("/mockup");
 
   const card = page.locator(".review-card").filter({ hasText: running.title });
-  await expect(card.locator(".review-card-summary-state")).toHaveText("35% · 生成预览");
+  await expect(card.locator(".review-card-summary-state")).toHaveText("生成中 · 35% · 生成预览");
 
   running.job_stage = "export";
   running.job_stage_label = "导出";
-  await expect(card.locator(".review-card-summary-state")).toHaveText("90% · 整理文件", { timeout: 5_000 });
+  await expect(card.locator(".review-card-summary-state")).toHaveText("生成中 · 90% · 整理文件", { timeout: 5_000 });
 
   await card.click();
   await expect(page).toHaveURL(`/mockup/${running.id}`);
@@ -121,9 +121,10 @@ test("打样失败可重试同一份机上稿", async ({ page, syntheticApi }) =
   };
   syntheticApi.mockups.push(failed);
   await page.goto(`/mockup/${failed.id}`);
+  await expect(page.locator(".mockup-sheet").getByText("生成中断", { exact: true }).first()).toBeVisible();
   await expect(page.getByRole("button", { name: "重试" })).toBeVisible();
   await page.getByRole("button", { name: "重试" }).click();
-  await expect(page.getByText("生成中", { exact: true }).first()).toBeVisible();
+  await expect(page.getByRole("heading", { name: "排队中" })).toBeVisible();
   expect(
     syntheticApi.calls.some((call) => call.method === "POST" && call.path === `/api/mockups/${failed.id}/retry`),
   ).toBeTruthy();
@@ -139,7 +140,7 @@ test("结构待确认和不支持均显示可执行状态，不伪装成打样�
     structure_code: "structure_face_mapping_incomplete",
     structure_message: "请选择产品正面",
     created_at: "2026-08-27T01:23:00.000Z",
-    files: [],
+    ...twoSidedPouchPreview(),
   };
   const unsupported: SyntheticMockup = {
     id: "666666666666",
@@ -156,7 +157,8 @@ test("结构待确认和不支持均显示可执行状态，不伪装成打样�
   await page.goto("/mockup");
 
   await expect(
-    page.locator(".review-card").filter({ hasText: reviewRequired.title }).locator(".review-card-summary-state"),
+    page.locator(".review-col").filter({ has: page.locator(".review-col-head").getByText("待选正面", { exact: true }) })
+      .locator(".review-card").filter({ hasText: reviewRequired.title }).locator(".review-card-summary-state"),
   ).toHaveText("待选正面");
   await expect(
     page.locator(".review-card").filter({ hasText: unsupported.title }).locator(".review-card-summary-state"),

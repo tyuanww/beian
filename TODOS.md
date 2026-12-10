@@ -6,6 +6,8 @@
 
 ## 当前打样收尾
 
+- [ ] **历史打样状态与分页的线上验收。** 本地已验证六个轮廓但无法成盒的稿件显示生成失败，旧版中断单可提交正面并进入队列。杭州发版后按同一作业 ID 核对历史、看板与详情，再核对两个看板翻页。真稿渲染另留相应验收证据。[界面合同](docs/contracts/interface.md#看板与打样状态)
+
 2026-11-25 已核实杭州生产为 **0.31.1.34**。合并提交 `87b10e181e418772a55ed93421853f1fb48716ad`。杭州发布、Illustrator 身份检查、Blender 质量门和公网版本均已核对。[PR #56](https://github.com/tyuanww/beian/pull/56) · [杭州发布](https://github.com/tyuanww/beian/actions/runs/45552881613)
 
 10ml 混层原单已通过本轮验收。Windows 用同一原稿副本重新生成，核验了盒型、正面两处激凹和产物。该单的线上原尺寸 PNG 也已实际保存并解码。证据在仓库外的 `beian-evidence/mockup-hd-transfer-checks-20261125/`，分别见 `windows-original-acceptance.md` 和 `verification.md`。这两条记录分别证明本机处理和公网下载。

@@ -16,12 +16,13 @@ export type WaitCardCopyOpts = {
   job_eta_s?: number;
   queue_ahead?: number;
   feishuReady?: boolean;
+  title?: string;
 };
 
 
 /** 等待圆盘逐字，和 WaitCard 标题同一套：检查中 / 复核中 / 生成中。 */
-export function waitLoaderLetters(kind: WaitKind): string[] {
-  return Array.from(TITLE[kind]);
+export function waitLoaderLetters(kind: WaitKind, title = TITLE[kind]): string[] {
+  return Array.from(title);
 }
 
 function queueLine(queue_ahead?: number): string {
@@ -42,6 +43,7 @@ function figmaWaitBody(kind: WaitKind): string {
 }
 
 function visibleStage(stage: string): string {
+  if (stage === "正在出图" || stage === "识别结构") return "识别结构";
   if (/(ocr|认字|文字识别)/i.test(stage)) return "读取文字";
   if (/(match|对照|对红)/i.test(stage)) return "检查内容";
   if (/(layout|分区)/i.test(stage)) return "整理版面";
@@ -205,7 +207,7 @@ export function liveNavPulse(body: { jobs?: unknown } | null | undefined): {
 }
 
 export function waitCardCopy(opts: WaitCardCopyOpts): { title: string; eta: string; hint: string } {
-  const title = TITLE[opts.kind];
+  const title = opts.title ?? TITLE[opts.kind];
   const leave = leaveHint(opts.kind, opts.feishuReady);
   if (opts.job_status === "queued") {
     const q = queueLine(opts.queue_ahead);

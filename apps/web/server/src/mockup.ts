@@ -22,6 +22,7 @@ import { createHash } from "node:crypto";
 import { DATA_DIR, PACKAGING } from "./config.js";
 import { blenderBin } from "./settings.js";
 import { forgetHistory, noteHistoryMockup } from "./historyIndex.js";
+import { isMockupRecordStatus, mockupDisplayStatus, type MockupRecordStatus } from "./jobDisplayStatus.js";
 import { canAccessOwner, isTid, replaceFile, type Viewer } from "./tasks.js";
 import { atomicReplaceJobJson } from "./mockupAtomicWrite.js";
 import { collapseHomeUser, guardErrorFields } from "./pathRedact.js";
@@ -56,7 +57,7 @@ type PrintFaceRepairRequest = {
 
 export type MockupJob = {
   id: string;
-  status: "queued" | "running" | "review_required" | "unsupported" | "done" | "failed";
+  status: MockupRecordStatus;
   title?: string;
   error?: string;
   created_at: string;
@@ -200,7 +201,7 @@ type StructureInputCandidates = {
   preview?: StructureInputPreview;
 };
 
-export type StructurePreviewFace = {
+type StructurePreviewFace = {
   id: string;
   bounds_mm: [number, number, number, number];
   centroid_mm: [number, number];
@@ -209,7 +210,7 @@ export type StructurePreviewFace = {
   rectangular: boolean;
 };
 
-export type StructureNetProposal = {
+type StructureNetProposal = {
   schema: "box-net-proposal/3" | "pouch-net-proposal/1";
   id: string;
   face_ids: string[];
@@ -409,6 +410,16 @@ export function readMockupFromDisk(id: string): MockupJob | undefined {
   try {
     const job = JSON.parse(readFileSync(p, "utf8")) as MockupJob;
     if (!job || typeof job !== "object" || Array.isArray(job) || job.id !== id) return undefined;
+    // 旧版唯一正面自动确认在释放 worker 后曾保存 queued/running。恢复到可人工接续的状态。
+    if (job.status === "queued" && job.job_status === "running" && job.job_kind === "mockup"
+      && job.job_stage === "structure" && job.structure_status === "review_required"
+      && job.structure_code === "structure_face_mapping_incomplete" && job.job_pid === undefined) {
+      job.status = "review_required";
+      job.job_status = "waiting_input";
+      delete job.job_stage;
+      delete job.job_stage_label;
+      delete job.job_eta_s;
+    }
     return job;
   } catch {
     return undefined;
@@ -427,14 +438,9 @@ export function loadMockup(id: string): MockupJob | undefined {
     rememberMockup(hit);
     return hit;
   }
-  try {
-    const job = JSON.parse(readFileSync(p, "utf8")) as MockupJob;
-    rememberMockup(job);
-    return job;
-  } catch {
-    cache.delete(id);
-    return undefined;
-  }
+  const job = readMockupFromDisk(id);
+  if (job) rememberMockup(job);
+  return job;
 }
 
 export function getJob(id: string): MockupJob | undefined {
@@ -464,12 +470,11 @@ export function loadAllMockups(): MockupJob[] {
   return mockupStoreSnapshot().jobs;
 }
 
-const MOCKUP_STATUSES = new Set(["queued", "running", "review_required", "unsupported", "done", "failed"]);
 const MOCKUP_JOB_STATUSES = new Set(["queued", "running", "waiting_input", "succeeded", "failed"]);
 
 /** Keep corrupt or contradictory durable state out of release counters. */
 function hasValidMockupJobState(job: MockupJob): boolean {
-  if (!MOCKUP_STATUSES.has(job.status)) return false;
+  if (!isMockupRecordStatus(job.status)) return false;
   const repair = job.print_faces_request;
   if (repair && (!/^[a-f0-9]{32}$/.test(repair.id) || !["queued", "running", "succeeded", "failed"].includes(repair.status)
     || typeof repair.created_at !== "string" || typeof repair.actor_id !== "string"
@@ -507,17 +512,9 @@ export function mockupStoreSnapshot(): { jobs: MockupJob[]; unreadable: number; 
   if (!existsSync(root)) return { jobs: out, unreadable, unreadable_ids };
   for (const name of readdirSync(root, { withFileTypes: true })) {
     if (!name.isDirectory()) continue;
-    const path = jobPath(name.name, false);
     try {
-      const job = JSON.parse(readFileSync(path, "utf8")) as MockupJob;
-      if (
-        !job
-        || typeof job !== "object"
-        || Array.isArray(job)
-        || !isTid(job.id)
-        || job.id !== name.name
-        || !hasValidMockupJobState(job)
-      ) {
+      const job = readMockupFromDisk(name.name);
+      if (!job || !hasValidMockupJobState(job)) {
         throw new Error("invalid mockup record");
       }
       rememberMockup(job);
@@ -603,7 +600,31 @@ export function publicRenderMutation(
   return summary;
 }
 
-function publicMockupSummaryFields(job: MockupJob, view: MockupErrorView = {}) {
+function frontPreviews(job: MockupJob, resolution: StructureResolution | undefined) {
+  const structure_preview = job.flat_pouch_faces ? undefined : structurePreviewFromResolution(job, resolution);
+  const flat = awaitingFlatPouchFront(job) ? verifiedFlatPouchPreview(job, resolution) : undefined;
+  const flat_pouch_preview = flat && flatPouchFaceImagesReady(job) ? {
+    image_url: `/api/mockups/${job.id}/structure-preview`,
+    page_size_mm: flat.page_size_mm,
+    faces: flat.faces,
+  } : undefined;
+  return { structure_preview, flat_pouch_preview, flatSourceHash: flat?.sourceHash };
+}
+
+export function displayStatusForMockup(job: MockupJob, previews?: ReturnType<typeof frontPreviews>) {
+  if (job.status !== "review_required") return mockupDisplayStatus(job);
+  if (job.structure_status !== "review_required" || job.job_status !== "waiting_input") return "mockup_failed";
+  const front = previews ?? frontPreviews(job, readStructureResolution(job));
+  const status = mockupDisplayStatus({ ...job, ...front });
+  if (status === "mockup_awaiting_front" && front.structure_preview) {
+    const inputs = [job.source_path, job.structure_artwork_path, job.manifest_path];
+    if (inputs.some(path => !mockupContainedRegularPath(job.id, path))
+      || !verifiedMockupPng(job.id, job.structure_artwork_preview_path)) return "mockup_failed";
+  }
+  return status;
+}
+
+function publicMockupSummaryFields(job: MockupJob, view: MockupErrorView = {}, previews?: ReturnType<typeof frontPreviews>) {
   const guarded = view.admin ? undefined : guardedMockupErrors(job);
   const legacyError = guarded ? guarded.error : publicMockupError(job.error);
   const jobError = guarded ? guarded.job_error : publicMockupError(job.job_error);
@@ -612,6 +633,7 @@ function publicMockupSummaryFields(job: MockupJob, view: MockupErrorView = {}) {
     ...(guarded?.flags || {}),
     id: job.id,
     status: job.status,
+    display_status: displayStatusForMockup(job, previews),
     title: job.title || "",
     error: legacyError || jobError,
     created_at: job.created_at,
@@ -648,15 +670,15 @@ export type PublicMockupView = MockupErrorView & {
 
 export function publicMockup(job: MockupJob, view: PublicMockupView = {}) {
   const resolution = readStructureResolution(job);
-  const structurePreview = job.flat_pouch_faces ? undefined : structurePreviewFromResolution(job, resolution);
-  const flatPreview = awaitingFlatPouchFront(job) ? verifiedFlatPouchPreview(job, resolution) : undefined;
+  const previews = frontPreviews(job, resolution);
+  const { structure_preview: structurePreview, flat_pouch_preview: flatPreview } = previews;
   const cartonPage = structurePreview?.net_proposals.length && structurePreview.image_url
     ? structurePreview.page_size_mm
     : undefined;
   const artworkPage = flatPreview?.page_size_mm ?? cartonPage;
   const artworkPreview = job.status === "done" && mockupStructureArtworkPreviewPath(job);
   return {
-    ...publicMockupSummaryFields(job, view),
+    ...publicMockupSummaryFields(job, view, previews),
     files: visibleMockupFiles(job),
     can_repair_print_faces: canRepairPrintFaces(job),
     print_faces_repair: job.print_faces_request ? { status: job.print_faces_request.status, error: job.print_faces_request.error } : undefined,
@@ -669,12 +691,8 @@ export function publicMockup(job: MockupJob, view: PublicMockupView = {}) {
     studio_relit_by: job.studio_relit_by,
     studio_relit_at: job.studio_relit_at,
     flat_pouch_front_face: job.flat_pouch_faces === 2 ? job.flat_pouch_front_face : undefined,
-    flat_pouch_preview: flatPreview && {
-      image_url: `/api/mockups/${job.id}/structure-preview`,
-      page_size_mm: flatPreview.page_size_mm,
-      faces: flatPreview.faces,
-    },
-    front_artwork_layers: artworkPage && frontArtworkLayers(job, resolution, artworkPage, flatPreview?.sourceHash),
+    flat_pouch_preview: flatPreview,
+    front_artwork_layers: artworkPage && frontArtworkLayers(job, resolution, artworkPage, previews.flatSourceHash),
     structure_preview: structurePreview,
     structure_input: job.flat_pouch_faces || view.structureDesk === false
       ? undefined
@@ -832,7 +850,7 @@ function flatPouchGeometry(job: MockupJob, resolution: StructureResolution | und
 }
 
 // Validate complete chunk framing and checksums, including on reread after publication.
-export function verifiedMockupPng(jobId: string, path: string | undefined) {
+function verifiedMockupPng(jobId: string, path: string | undefined) {
   const contained = mockupContainedRegularPath(jobId, path);
   if (!contained) return undefined;
   try {
@@ -844,6 +862,10 @@ export function verifiedMockupPng(jobId: string, path: string | undefined) {
   } catch {
     return undefined;
   }
+}
+
+export function flatPouchFaceImagesReady(job: MockupJob): boolean {
+  return flatPouchFaceNames(2).every(name => verifiedMockupPng(job.id, fileOf(job, `read_${name}`)?.path));
 }
 
 function verifiedFlatPouchPreview(job: MockupJob, resolution = readStructureResolution(job)) {
@@ -1636,12 +1658,7 @@ function structurePreviewFromResolution(
       }
     }
     const pageSize = finiteNumbers(resolution.structure?.source?.page_size, 2);
-    const previewPath = job.structure_artwork_preview_path;
-    const hasPreview = Boolean(
-      previewPath &&
-      existsSync(previewPath) &&
-      underJobDir(job.id, previewPath),
-    );
+    const hasPreview = mockupStructureArtworkPreviewPath(job);
     return {
       faces,
       net_proposals: netProposals,

@@ -46,7 +46,7 @@ describe("historyTaskRow", () => {
       queue_ahead: 1,
     });
     assert.equal(row.kind, "mockup");
-    assert.equal(row.status, "生成中");
+    assert.equal(row.status, "排队中");
     assert.equal(row.color, "processing");
     assert.equal(row.live, "前面还有 1 单");
   });
@@ -86,6 +86,7 @@ describe("historyTaskRow", () => {
       status: "review_required",
       structure_status: "review_required",
       structure_code: "structure_face_mapping_incomplete",
+      display_status: "mockup_awaiting_front",
       job_status: "waiting_input",
       files: [],
     });

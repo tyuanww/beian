@@ -4,7 +4,6 @@
   "policy": {"vulture_min_confidence":80,"knip_mode":"repository"},
   "findings": [
     {"tool":"knip","kind":"binaries","path":"apps/web/ui/package.json","symbol":"tsx","line":0,"confidence":100},
-    {"tool":"knip","kind":"dependencies","path":"apps/web/ui/package.json","symbol":"@ant-design/icons","line":17,"confidence":100},
     {"tool":"knip","kind":"exports","path":"apps/web/server/src/auth.ts","symbol":"allowedTenantKey","line":215,"confidence":100},
     {"tool":"knip","kind":"exports","path":"apps/web/server/src/auth.ts","symbol":"pkcePair","line":338,"confidence":100},
     {"tool":"knip","kind":"exports","path":"apps/web/server/src/auth.ts","symbol":"rememberTenantKey","line":224,"confidence":100},

@@ -181,7 +181,10 @@ def test_hono_packaging_timeout_matches_outer_ceiling():
     assert "MOCKUP_TIMEOUT_MS = 1_260_000" in jobs
     assert 'job_eta_s = structure ? 120 : 60' not in jobs
     assert 'current.job_eta_s = 120' not in jobs
-    assert "illustrator_saving_artwork_pdf" in jobs
+    stages = (PACKAGING.parents[1] / "apps" / "web" / "server" / "src" / "jobDisplayStatus.ts").read_text(
+        encoding="utf-8"
+    )
+    assert 'illustrator_saving_artwork_pdf: "保存印刷 PDF"' in stages
     assert "illustratorSlotBusy" in jobs
     pipeline_source = PIPELINE.read_text(encoding="utf-8")
     assert "ILLUSTRATOR_TIMEOUT_SECONDS = 1260" in pipeline_source

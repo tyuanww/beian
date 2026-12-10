@@ -2,7 +2,7 @@
   "node_suites": [
     {
       "name": "server",
-      "min_tests": 1344,
+      "min_tests": 1345,
       "allowed_skips": [
         "protects PDF signatures and recompresses shared images once within the saved budget",
         "rejects an ancestor chain that aliases /private/tmp and leaves external bytes unchanged",
@@ -11,7 +11,7 @@
     },
     {
       "name": "ui",
-      "min_tests": 817,
+      "min_tests": 819,
       "allowed_skips": []
     }
   ],

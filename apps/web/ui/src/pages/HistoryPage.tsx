@@ -4,9 +4,9 @@ import { api, ApiError, type PendingUploadReceipt } from "../api";
 import { uploadStore } from "../uploadStore";
 import type { HistoryItem, HistoryResult } from "../batchTypes";
 import { customerCopy } from "./customerCopy";
-import { COMPRESSION_STATUS_LABEL, creatorLabel } from "../copy/labels";
+import { creatorLabel } from "../copy/labels";
 import { HistoryFiles } from "./HistoryFiles";
-import { emptyHistoryFilters, historyDeletable, historyKey, historyLive, historyQuery, historyStatusColor, historyTimeFilters, historyTypeLabels, normalizeHistoryFilters, type HistoryFilters, type HistoryTimeMode } from "./historyQuery";
+import { emptyHistoryFilters, historyDeletable, historyKey, historyLive, historyQuery, historyRowStatus, historyStatusOptions, historyTimeFilters, historyTypeLabels, normalizeHistoryFilters, type HistoryFilters, type HistoryTimeMode } from "./historyQuery";
 
 // Kept for callers of the existing row action helper during the data transition.
 import { historyCanDelete, type HistoryRow } from "./historyRows";
@@ -19,7 +19,7 @@ export function historyRowAction(row: HistoryRow, editing: boolean) {
 type Props = { owner: string; canCreate: boolean; canDelete: boolean;
   onOpenTask: (id: string) => void; onOpenMockup: (id: string) => void; onOpenCompression: (id: string) => void;
   onOpenUpload: (kind: PendingUploadReceipt["kind"], receipt?: string | null) => void };
-type Saved = { filters: HistoryFilters; cursors: string[]; page: number; scroll: number };
+type Saved = { displayStatusFilters?: boolean; filters: HistoryFilters; cursors: string[]; page: number; scroll: number };
 /**
  * v3：筛选只存英文 key（类型 review/mockup…、状态是后端值）。v2 及更早可能存过中文显示值，
  * 一律不读；即使 v3 里混进中文或未知值，也回退到「全部」（空字符串），不抛错。
@@ -41,13 +41,15 @@ export function restore(key: string, storage: StorageLike | null = defaultStorag
           return { filters: { ...filters, ...recent }, cursors: [""], page: 0, scroll: 0 };
         }
       }
+      if (filters.status !== (value.filters.status || "") || filters.type !== (value.filters.type || "")
+        || (filters.status && !value.displayStatusFilters)) {
+        return { filters, cursors: [""], page: 0, scroll: 0 };
+      }
       return { filters, cursors: value.cursors.filter(item => typeof item === "string"), page: value.page, scroll: Number(value.scroll) || 0 };
     }
   } catch { /* Storage may be disabled. */ }
   return { filters: { ...emptyHistoryFilters }, cursors: [""], page: 0, scroll: 0 };
 }
-const stateLabels: Record<string, string> = { in_review: "待确认", pending_review: "待确认", comparing: "检查中", compare_failed: "检查失败", reworking: "复核中", uploaded: "待处理", queued: "排队中", running: "处理中", done: "已完成", completed: "已完成", signed: "已提交", failed: "失败", partial: "部分完成", unmet_target: COMPRESSION_STATUS_LABEL.unmet_target, ready: "待处理", uploading: "上传中", compared: "待确认", review_required: "待确认", unsupported: "不支持", reworked: "复核完成", idle: "待处理" };
-
 export function HistoryPage({ owner, canCreate, canDelete, onOpenTask, onOpenMockup, onOpenCompression, onOpenUpload }: Props) {
   const { message, modal } = App.useApp();
   const storageKey = historyStorageKey(owner);
@@ -64,7 +66,7 @@ export function HistoryPage({ owner, canCreate, canDelete, onOpenTask, onOpenMoc
   const [deleting, setDeleting] = useState(false);
   const restoreScroll = useRef(true);
   const query = historyQuery(state.filters, state.cursors[state.page]);
-  useEffect(() => { try { sessionStorage.setItem(storageKey, JSON.stringify(state)); } catch { /* Use memory. */ } }, [state, storageKey]);
+  useEffect(() => { try { sessionStorage.setItem(storageKey, JSON.stringify({ ...state, displayStatusFilters: true })); } catch { /* Use memory. */ } }, [state, storageKey]);
   useEffect(() => {
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
@@ -98,7 +100,7 @@ export function HistoryPage({ owner, canCreate, canDelete, onOpenTask, onOpenMoc
   }
   function rememberScroll() {
     const scroll = document.querySelector(".stage")?.scrollTop || window.scrollY;
-    try { sessionStorage.setItem(storageKey, JSON.stringify({ ...state, scroll })); } catch { /* No persistence. */ }
+    try { sessionStorage.setItem(storageKey, JSON.stringify({ ...state, scroll, displayStatusFilters: true })); } catch { /* No persistence. */ }
   }
   async function open(row: HistoryItem) {
     if (editing) { if (historyDeletable(row)) toggle(row); return; }
@@ -137,18 +139,14 @@ export function HistoryPage({ owner, canCreate, canDelete, onOpenTask, onOpenMoc
     else { message.success("已删除选中的记录"); setEditing(false); }
     setState(current => ({ ...current, page: 0, cursors: [""], scroll: 0 })); setRefresh(value => value + 1);
   }
-  const label = (status: string) => stateLabels[status] || status;
-  const statuses = new Set(Object.keys(data?.facets.status || {}));
-  if (!state.filters.type || state.filters.type === "compression") statuses.add("unmet_target");
-  else statuses.delete("unmet_target");
-  if (state.filters.status) statuses.add(state.filters.status);
+  const statusOptions = historyStatusOptions(data?.facets.status, state.filters);
   return <section className="batch-page history-page">
     <header className="page-head"><div><h1 className="page-title">历史</h1><p className="page-lead">按名称、类型和日期找记录。</p></div><Space><Button aria-label="刷新历史" onClick={() => setRefresh(value => value + 1)} loading={loading && !building}>刷新</Button>{canDelete ? <Button disabled={deleting} onClick={() => { setEditing(value => !value); setSelected([]); }}>{editing ? "完成" : "管理"}</Button> : null}</Space></header>
     <div className="batch-card history-filterbar">
       <Input.Search aria-label="搜索历史" placeholder="搜索名称或文件" allowClear value={search} onChange={event => { setSearch(event.target.value); if (!event.target.value) filters({ q: "" }); }} onSearch={q => filters({ q })} enterButton="搜索" />
       <div className="history-filter-grid">
         <Select aria-label="类型" value={state.filters.type} onChange={type => filters({ type, status: "" })} options={[{ value: "", label: "所有类型" }, ...Object.entries(historyTypeLabels).map(([value, text]) => ({ value, label: text }))]} />
-        <Select aria-label="状态" value={state.filters.status} onChange={status => filters({ status })} options={[{ value: "", label: "所有状态" }, ...[...statuses].map(value => ({ value, label: label(value) }))]} />
+        <Select aria-label="状态" value={state.filters.status} onChange={status => filters({ status })} options={[{ value: "", label: "所有状态" }, ...statusOptions]} />
         <Input.Search aria-label="创建人" placeholder="创建人" value={creator} allowClear onChange={event => { setCreator(event.target.value); if (!event.target.value) filters({ creator: "" }); }} onSearch={value => filters({ creator: value })} />
         <Select aria-label="时间范围" value={state.filters.time_mode} onChange={(mode: HistoryTimeMode) => filters(mode === "custom" ? { time_mode: mode } : historyTimeFilters(mode))} options={[{ value: "all", label: "所有时间" }, { value: "recent", label: "近 7 天" }, { value: "custom", label: "自选时间" }]} />
         <Button onClick={() => { setSearch(""); setCreator(""); filters({ ...emptyHistoryFilters }); }}>清除筛选</Button>
@@ -167,7 +165,10 @@ export function HistoryPage({ owner, canCreate, canDelete, onOpenTask, onOpenMoc
         columns={[
           { title: "记录 / 文件", key: "title", render: (_, row) => <div className="batch-file-name"><button className="history-title-button" aria-label={`打开${historyTypeLabels[row.type]}记录：${row.title}`} onClick={() => void open(row)}>{row.title || row.product_name || "未命名记录"}</button><HistoryFiles key={`${historyKey(row)}:${row.matched_names.join("\n")}`} names={row.names} matched={row.matched_names} query={state.filters.q} />{editing && !historyDeletable(row) ? <small>处理完成后可删除</small> : null}</div> },
           { title: "类型", dataIndex: "type", width: 90, render: (type: HistoryItem["type"]) => historyTypeLabels[type] },
-          { title: "状态", dataIndex: "status", width: 130, render: (status: string) => <Tag color={historyStatusColor(status)}>{label(status)}</Tag> },
+          { title: "状态", key: "status", width: 160, render: (_, row) => {
+            const { text, color, live } = historyRowStatus(row);
+            return <div><Tag color={color}>{text}</Tag>{live ? <div className="review-card-live">{live}</div> : null}</div>;
+          } },
           { title: "创建人", dataIndex: "creator_name", width: 160, render: (name: string | null) => creatorLabel(name) },
           { title: "创建时间", dataIndex: "created_at", width: 185, render: (iso: string) => new Date(iso).toLocaleString("zh-CN", { hour12: false, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) },
         ]} />

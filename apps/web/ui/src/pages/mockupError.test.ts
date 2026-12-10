@@ -1,14 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { mockupFailReason, mockupFailTag } from "./mockupError.js";
-
-describe("mockupFailTag", () => {
-  it("stays a short board label", () => {
-    assert.equal(mockupFailTag(), "生成中断");
-  });
-});
+import { mockupFailReason } from "./mockupError.js";
 
 describe("mockupFailReason", () => {
+  it("uses a failure message when there is no interruption evidence", () => {
+    assert.equal(mockupFailReason(), "生成失败，请重试。");
+  });
+
   it("explains artboard mismatch without a Windows path", () => {
     const raw =
       "AI画板尺寸与模板不符：实际=[1498.67, 1446.0]，模板=[2833.5, 1507.67]，文件=C:\\supply\\data\\mockups\\x.ai";

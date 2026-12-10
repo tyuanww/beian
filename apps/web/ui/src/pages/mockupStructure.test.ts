@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { ApiError } from "../api.js";
+import { mockupDisplayStatus } from "../../../server/src/jobDisplayStatus.js";
 import {
   illustratorLayerPreviewD,
   illustratorPreviewPathD,
@@ -15,7 +16,6 @@ import {
   structureIssueCopy,
   structurePolygonPoints,
   structureProposalHasRealPolygons,
-  structureStatusLabel,
   structureViewBox,
   validTurnsForFace,
 } from "./mockupStructure.js";
@@ -174,16 +174,13 @@ describe("mockup V2 structure UX", () => {
   });
 
   it("distinguishes a human confirmation from a failed mockup", () => {
-    assert.equal(structureStatusLabel({ structure_status: "analyzing" }), "正在出图");
-    assert.equal(structureStatusLabel({ structure_status: "review_required" }), "生成失败");
-    assert.equal(
-      structureStatusLabel({
-        structure_status: "review_required",
-        structure_code: "structure_face_mapping_incomplete",
-      }),
-      "待选正面",
-    );
-    assert.equal(structureStatusLabel({ structure_status: "unsupported" }), "结构暂不支持");
+    assert.equal(mockupDisplayStatus({ status: "running", structure_status: "analyzing" }), "mockup_recognizing");
+    assert.equal(mockupDisplayStatus({ status: "review_required" }), "mockup_failed");
+    assert.equal(mockupDisplayStatus({
+      status: "review_required",
+      structure_code: "structure_face_mapping_incomplete",
+    }), "mockup_failed");
+    assert.equal(mockupDisplayStatus({ status: "unsupported", job_status: "failed" }), "mockup_unsupported");
     assert.match(
       structureIssueCopy({ structure_code: "structure_semantics_missing" }),
       /未能从稿件识别出打样所需的刀线和折线/,

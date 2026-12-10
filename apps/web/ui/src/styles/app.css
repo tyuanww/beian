@@ -839,6 +839,88 @@ html[data-theme="dark"] .workspace {
   text-align: center;
 }
 
+.desk-column-dialog {
+  display: flex;
+  flex-direction: column;
+  max-block-size: calc(100dvh - 32px);
+}
+
+.desk-column-dialog-body {
+  display: flex;
+  min-block-size: 0;
+}
+
+.desk-column-dialog-scroll {
+  inline-size: 100%;
+  padding: 2px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.desk-column-dialog-table {
+  min-inline-size: 640px;
+}
+
+.desk-column-dialog-record {
+  display: block;
+  min-block-size: 40px;
+  max-inline-size: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.desk-column-dialog-record:hover,
+.desk-column-dialog-record:focus-visible {
+  text-decoration: underline;
+}
+
+.desk-column-pagination [data-slot="pagination-content"] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.desk-column-pagination [role="status"] {
+  display: block;
+  font-size: max(13px, 0.875em);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.desk-column-pagination button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-block-size: 40px;
+  min-inline-size: 40px;
+  padding-inline: 6px;
+  border: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+  border-radius: var(--radius-nav);
+  color: inherit;
+  background: transparent;
+  font-size: max(13px, 0.875em);
+  white-space: nowrap;
+}
+
+.desk-column-pagination button[aria-disabled="false"]:hover {
+  background: color-mix(in srgb, currentColor 8%, transparent);
+}
+
+.desk-column-pagination button[aria-disabled="true"] {
+  opacity: 0.52;
+  cursor: default;
+}
+
 .review-card {
   display: flex;
   flex-direction: column;

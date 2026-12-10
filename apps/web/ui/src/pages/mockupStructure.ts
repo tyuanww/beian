@@ -98,15 +98,6 @@ export function sameStructureLayerSelection(input: StructureInput, selectedIds: 
     && normalized.every((id, index) => id === input.selected_ids[index]);
 }
 
-export function structureStatusLabel(job: Pick<MockupJob, "structure_status" | "structure_code">): string | null {
-  if (job.structure_status === "analyzing") return "正在出图";
-  if (job.structure_status === "review_required") {
-    return job.structure_code === "structure_face_mapping_incomplete" ? "待选正面" : "生成失败";
-  }
-  if (job.structure_status === "unsupported") return "结构暂不支持";
-  return null;
-}
-
 const SOURCE_SCAN_REASONS = new Map([
   ["structure_semantics_missing", "未导出可用的刀线和折线。"],
   ["structure_box_net_missing", "识别到了刀线或折线，仍未组成完整花盒。"],
@@ -138,6 +129,9 @@ export function structureIssueCopy(
     }
     if (input.selected_ids.length) return "所选图层未导出可用的刀线和折线。";
     return "未能自动识别结构。请勾选「刀版」或「刀线」后重新识别。";
+  }
+  if (job.structure_code === "structure_face_mapping_incomplete") {
+    return customerCopy(message) || "尚未识别到可选正面。请设计师补齐包装面的刀线和折线后重新上传。";
   }
   if (job.structure_code === "structure_flattened_artwork") {
     return "这份稿已合并成一层。请上传保留刀线的源稿。";

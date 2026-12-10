@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { emptyHistoryFilters, historyQuery, historyStatusColor, historyTimeFilters } from "./historyQuery.js";
+import { emptyHistoryFilters, historyQuery, historyStatusColor, historyStatusOptions, historyTimeFilters } from "./historyQuery.js";
 import { hrefOf, parsePath, isSpaPath } from "../appRoute.js";
 import { displayBytes, validateCompressionFiles } from "./CompressionPage.js";
 import { setUploadLimitFromMe } from "../uploadLimit.js";
@@ -19,7 +19,7 @@ it("uses seven inclusive local calendar days across a year boundary without send
   assert.equal(query.has("time_mode"), false);
   assert.equal(query.get("date_from"), "2025-12-28");
   assert.equal(query.get("date_to"), "2026-01-03");
-  assert.equal(query.get("status"), "unmet_target");
+  assert.equal(query.get("display_status"), "unmet_target");
   const all = new URLSearchParams(historyQuery({ ...emptyHistoryFilters, ...historyTimeFilters("all") }));
   assert.equal(all.has("date_from"), false);
   assert.equal(all.has("date_to"), false);
@@ -31,6 +31,16 @@ it("distinguishes failures from processing and partial results", () => {
   assert.equal(historyStatusColor("comparing"), "processing");
   assert.equal(historyStatusColor("partial"), "warning");
   assert.equal(historyStatusColor("unmet_target"), "warning");
+});
+it("keeps all eight mockup filters available under a selected mockup status", () => {
+  const facet = { mockup_failed: 1 };
+  const options = historyStatusOptions(facet, { ...emptyHistoryFilters, type: "mockup", status: "mockup_failed" });
+  assert.deepEqual(options.map(option => option.label), [
+    "排队中", "识别中", "待选正面", "生成中", "生成失败", "生成中断", "暂不支持", "已完成",
+  ]);
+  const mixed = historyStatusOptions({ mockup_done: 1, done: 1 }, emptyHistoryFilters);
+  assert.ok(mixed.some(option => option.value === "mockup_done" && option.label === "打样 · 已完成"));
+  assert.ok(mixed.some(option => option.value === "done" && option.label === "已完成"));
 });
 it("restores compression detail and receipt routes without changing review routes", () => {
   const route = parsePath("/compress/abcdef123456");

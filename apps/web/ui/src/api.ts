@@ -1,3 +1,4 @@
+import type { MockupDisplayStatus, MockupRecordStatus } from "../../server/src/jobDisplayStatus.js";
 import type { CompressionBatch, HistoryResult, UnfoldedPrint } from "./batchTypes";
 import type { NativeTextEvidence } from "./pages/nativeTextEvidence";
 import type { GlbTextureInfo } from "./pages/mockupGlbTexture";
@@ -896,7 +897,8 @@ export type MockupJob = {
   unfolded_artwork_preview_url?: string;
   print_faces_zip?: { status: "unavailable" | "incomplete" | "ready"; reason?: "faces_incomplete"; file_key?: "print_faces_zip" };
   id: string;
-  status: "queued" | "running" | "review_required" | "unsupported" | "done" | "failed";
+  status: MockupRecordStatus;
+  display_status?: MockupDisplayStatus;
   title?: string;
   error?: string;
   created_at?: string;

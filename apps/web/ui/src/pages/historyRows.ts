@@ -1,5 +1,6 @@
 import type { MockupJob, TaskSummary } from "../api";
-import { creatorLabel, MOCKUP_STATUS_LABEL, NAV_LABEL, REVIEW_STATUS_LABEL, reviewCompletedLabel } from "../copy/labels";
+import { creatorLabel, NAV_LABEL, REVIEW_STATUS_LABEL, reviewCompletedLabel } from "../copy/labels";
+import { MOCKUP_DISPLAY_STATES, mockupDisplayStatus } from "../../../server/src/jobDisplayStatus.js";
 import { liveJobLine } from "./waitCard";
 
 export type HistoryRow = {
@@ -44,20 +45,7 @@ export type HistoryFilters = {
 };
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-const HISTORY_PAGE_SIZE = 10;
-
-export function paginateHistoryRows(
-  rows: HistoryRow[],
-  requestedPage: number,
-  pageSize = HISTORY_PAGE_SIZE,
-): { page: number; pageCount: number; rows: HistoryRow[] } {
-  const safeSize = Number.isFinite(pageSize) ? Math.max(1, Math.trunc(pageSize)) : HISTORY_PAGE_SIZE;
-  const pageCount = Math.max(1, Math.ceil(rows.length / safeSize));
-  const normalizedPage = Number.isFinite(requestedPage) ? Math.trunc(requestedPage) : 1;
-  const page = Math.min(pageCount, Math.max(1, normalizedPage));
-  const start = (page - 1) * safeSize;
-  return { page, pageCount, rows: rows.slice(start, start + safeSize) };
-}
+export { paginateRows as paginateHistoryRows } from "./paginateRows";
 
 function taskLive(row: TaskSummary): string | null {
   return liveJobLine({
@@ -113,42 +101,17 @@ export function historyTaskRow(row: TaskSummary): HistoryRow {
 }
 
 export function historyMockRow(row: MockupJob): HistoryRow {
-  const live = mockLive(row);
-  let status = "打样";
-  let color: HistoryRow["color"] = "default";
-  if (
-    row.status === "running" ||
-    row.status === "queued" ||
-    row.job_status === "running" ||
-    row.job_status === "queued"
-  ) {
-    status = MOCKUP_STATUS_LABEL.running;
-    color = "processing";
-  } else if (row.status === "done") {
-    status = MOCKUP_STATUS_LABEL.done;
-    color = "success";
-  } else if (row.structure_status === "review_required") {
-    status = row.structure_code === "structure_face_mapping_incomplete" ? MOCKUP_STATUS_LABEL.needFront : MOCKUP_STATUS_LABEL.failed;
-    color = row.structure_code === "structure_face_mapping_incomplete" ? "warning" : "error";
-  } else if (row.structure_status === "unsupported") {
-    status = MOCKUP_STATUS_LABEL.unsupported;
-    color = "error";
-  } else if (row.status === "failed") {
-    status = MOCKUP_STATUS_LABEL.interrupted;
-    color = "error";
-  } else {
-    status = row.status;
-  }
+  const { text, color, group } = MOCKUP_DISPLAY_STATES[row.display_status ?? mockupDisplayStatus(row)];
   return {
     resource: "mockup",
     kind: "mockup",
     id: row.id,
     title: row.title || row.files[0]?.name || row.id.slice(0, 8),
-    status,
+    status: text,
     color,
     at: row.created_at || "",
     actor: creatorLabel(row.owner),
-    live,
+    live: group === "running" ? mockLive(row) : null,
   };
 }
 

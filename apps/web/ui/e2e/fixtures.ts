@@ -9,6 +9,7 @@ import {
   type Route,
 } from "@playwright/test";
 import { hitStatusCode, pendingDetail, type JobErrorCode, type PendingItem } from "../../server/src/reviewCodes.ts";
+import { mockupDisplayStatus } from "../../server/src/jobDisplayStatus.ts";
 
 type SyntheticHit = {
   native_text_evidence?: unknown;
@@ -205,6 +206,21 @@ const FIXED_TIME = "2026-08-26T08:00:00.000Z";
 const REVIEW_IMAGE =
   "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='600' height='800'%3E%3Crect width='600' height='800' fill='%23fff'/%3E%3Ctext x='40' y='80' font-size='28'%3EE2E SYNTHETIC%3C/text%3E%3C/svg%3E";
 
+export function twoSidedPouchPreview(imageUrl = REVIEW_IMAGE): Pick<SyntheticMockup, "flat_pouch_faces" | "flat_pouch_preview" | "files"> {
+  return {
+    flat_pouch_faces: 2,
+    files: ["front", "back"].map((face) => ({ key: `read_${face}`, name: `panel_${face}.png` })),
+    flat_pouch_preview: {
+      image_url: imageUrl,
+      page_size_mm: [260, 150],
+      faces: [
+        { id: "front", points_mm: [[18, 11], [94, 11], [94, 31], [90, 34], [94, 37], [94, 129], [18, 129], [18, 37], [22, 34], [18, 31]] },
+        { id: "back", points_mm: [[126, 11], [202, 11], [202, 31], [198, 34], [202, 37], [202, 129], [126, 129], [126, 37], [130, 34], [126, 31]] },
+      ],
+    },
+  };
+}
+
 export function completedTask(id: string, title: string): SyntheticTask {
   return {
     id,
@@ -389,19 +405,27 @@ async function installSyntheticApi(page: Page, state: SyntheticApi) {
       if (method === "GET" && path === "/api/history") {
         let rows = [
           ...state.tasks.map(row => ({ id: row.id, type: "review", title: row.title, product_name: row.product_name || "", status: row.job_status === "running" ? "running" : row.status, ...(row.complete_kind ? { complete_kind: row.complete_kind } : {}), created_at: row.created_at || FIXED_TIME, creator_id: "ou_e2e_synthetic", creator_name: row.owner || "合成用户", names: [], matched_names: [], visibility: "team" })),
-          ...state.mockups.map(row => ({ id: row.id, type: "mockup", title: row.title, product_name: "", status: row.status, created_at: row.created_at || FIXED_TIME, creator_id: "ou_e2e_synthetic", creator_name: row.owner || "合成用户", names: row.files.map(file => file.name), matched_names: [], visibility: "team" })),
+          ...state.mockups.map(row => ({ id: row.id, type: "mockup", title: row.title, product_name: "", status: row.status, display_status: mockupDisplayStatus(row), created_at: row.created_at || FIXED_TIME, creator_id: "ou_e2e_synthetic", creator_name: row.owner || "合成用户", names: row.files.map(file => file.name), matched_names: [], visibility: "team" })),
           ...state.receipts.map(row => ({ id: row.id, type: "upload", title: row.product_name || row.files[0]?.name || "上传", product_name: row.product_name || "", status: "ready", created_at: row.created_at, creator_id: "ou_e2e_synthetic", creator_name: "合成用户", names: row.files.map(file => file.name), matched_names: [], visibility: "upload_owner" })),
           ...state.uploads.map(row => ({ id: row.id, type: "upload", title: row.product_name || row.files[0]?.name || "上传", product_name: row.product_name || "", status: "uploading", created_at: row.created_at, creator_id: "ou_e2e_synthetic", creator_name: "合成用户", names: row.files.map(file => file.name), matched_names: [], visibility: "upload_owner" })),
         ];
         const query = url.searchParams;
         if (query.get("type")) rows = rows.filter(row => row.type === query.get("type"));
-        if (query.get("status")) rows = rows.filter(row => row.status === query.get("status"));
+        const status = query.get("status");
+        const display = query.get("display_status");
+        if (display) rows = rows.filter(row => ("display_status" in row ? row.display_status : row.status) === display);
+        if (status) rows = rows.filter(row => row.status === status || ("display_status" in row && row.display_status === status));
         if (query.get("q")) rows = rows.filter(row => (row.title + row.names.join(" ")).includes(query.get("q")!));
         const offset = Number(query.get("cursor") || 0);
         const limit = Number(query.get("limit") || 10);
+        const statusCounts: Record<string, number> = {};
+        for (const row of rows) {
+          const key = "display_status" in row && typeof row.display_status === "string" ? row.display_status : row.status;
+          statusCounts[key] = (statusCounts[key] ?? 0) + 1;
+        }
         return json(route, { items: rows.slice(offset, offset + limit), total: rows.length,
           next_cursor: offset + limit < rows.length ? String(offset + limit) : null,
-          facets: { type: { review: rows.filter(row => row.type === "review").length, mockup: rows.filter(row => row.type === "mockup").length, compression: 0, upload: rows.filter(row => row.type === "upload").length }, status: Object.fromEntries(rows.map(row => [row.status, 1])) } });
+          facets: { type: { review: rows.filter(row => row.type === "review").length, mockup: rows.filter(row => row.type === "mockup").length, compression: 0, upload: rows.filter(row => row.type === "upload").length }, status: statusCounts } });
       }
       if (method === "GET" && path === "/api/uploads") {
         return json(route, [...state.receipts.map(readyUpload), ...state.uploads.map(pausedUpload)]);
