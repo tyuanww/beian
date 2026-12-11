@@ -95,6 +95,8 @@ export type MockupJob = {
   structure_source_sha256?: string;
   /** 服务端保留首次盘点结果，便于失败后重选；公开响应会去掉源稿哈希。 */
   structure_input_candidates?: StructureInputCandidates;
+  white_preview_request?: WhitePreviewRequest;
+  white_preview_check_pending?: true;
   /** 保存已选候选 ID。空数组表示已提交原稿重扫，缺省表示从未选层。 */
   structure_input_selection_ids?: string[];
   /** 提交结构输入时的识别轮次，用于复用同一轮的在途请求。 */
@@ -126,6 +128,20 @@ export type MockupJob = {
   /** Current-pointer commit and this bounded audit fact are one atomic replacement. Never public. */
   render_last_activation?: RenderActivationFact;
 };
+
+type WhitePreviewIdentity = {
+  id: string;
+  candidate_id: string;
+  front_face_id: string;
+  created_at: string;
+};
+type WhitePreviewRequest = WhitePreviewIdentity & (
+  { status: "queued" | "ready" }
+  | { status: "running"; worker_pid?: number }
+  | { status: "failed"; error: string }
+);
+export type WhitePreviewShot = "front" | "back";
+const WHITE_PREVIEW_FILENAMES = { front: "front_right_white.png", back: "back_left_white.png" };
 
 export type FlatPouchFaceCount = 1 | 2;
 export type FlatPouchFace = "front" | "back";
@@ -322,6 +338,7 @@ export function resetMockupCache(): void {
 export function beginStructureConfirmation(job: MockupJob): void {
   const current = readMockupFromDisk(job.id) ?? job;
   if (isGenerationManagedMockup(current)) throw generationManagedReject("structure");
+  if (whitePreviewActive(current)) throw Object.assign(new Error("正在生成白底图，暂时不能重新确认结构。"), { status: 409 });
   if (printFaceRepairActive(current)) throw Object.assign(new Error("正在补印刷面，暂时不能换正面。"), { status: 409 });
   if (unfoldedPrintActive(current)) throw Object.assign(new Error("正在做净版展开，暂时不能换正面。"), { status: 409 });
   if (current.render_mutation?.status === "queued" || current.render_mutation?.status === "running"
@@ -482,6 +499,7 @@ function hasValidMockupJobState(job: MockupJob): boolean {
     || typeof repair.created_at !== "string" || typeof repair.actor_id !== "string"
     || !/^[a-f0-9]{64}$/.test(repair.source_sha256) || (printFaceRepairActive(job) && job.status !== "done")
     || (repair.worker_pid !== undefined && (repair.status !== "running" || !Number.isSafeInteger(repair.worker_pid) || repair.worker_pid <= 0)))) return false;
+  if (!whitePreviewRequestValid(job)) return false;
   if (job.unfolded_print_request && !unfoldedRequestRecordValid(job.unfolded_print_request, job.status)) return false;
   if (job.unfolded_print_asset && !unfoldedAssetRecordValid(job.unfolded_print_asset)) return false;
   const hasKind = job.job_kind !== undefined;
@@ -696,6 +714,7 @@ export function publicMockup(job: MockupJob, view: PublicMockupView = {}) {
     flat_pouch_preview: flatPreview,
     front_artwork_layers: artworkPage && frontArtworkLayers(job, resolution, artworkPage, previews.flatSourceHash),
     structure_preview: structurePreview,
+    white_preview: publicWhitePreview(job, resolution),
     structure_input: job.flat_pouch_faces || view.structureDesk === false
       ? undefined
       : publicStructureInput(job, resolution),
@@ -751,6 +770,9 @@ type StructureResolution = {
     faces?: Array<{ role?: unknown } | null>;
   };
   input_candidates?: unknown;
+  white_preview?: unknown;
+  white_preview_checked?: unknown;
+  white_preview_problem?: unknown;
 };
 
 function readStructureResolution(job: MockupJob, path = job.structure_resolution_path): StructureResolution | undefined {
@@ -835,6 +857,143 @@ function flatPouchOutline(raw: unknown, pageSize: [number, number]): Array<[numb
     doubleArea += (leftX - x) * (rightY - y) - (rightX - x) * (leftY - y);
   }
   return Math.abs(doubleArea) > 1e-6 ? points : undefined;
+}
+
+function isWhitePreviewHold(job: MockupJob, resolution: StructureResolution | undefined): boolean {
+  return job.status === "unsupported" && job.structure_status === "unsupported"
+    && job.job_status === "waiting_input" && job.structure_code === "structure_snap_lock_fold_order_required"
+    && resolution?.status === "unsupported" && resolution.code === job.structure_code;
+}
+
+function whitePreviewCandidate(job: MockupJob, resolution: StructureResolution | undefined) {
+  const value = resolution?.white_preview;
+  if (!isWhitePreviewHold(job, resolution) || !isRecord(value) || value.schema !== "packaging-white-preview/1") return;
+  const id = canonicalSourceHash(value.id);
+  const artifactHash = canonicalSourceHash(value.artwork_sha256);
+  const sourceHash = canonicalSourceHash(value.source_sha256);
+  const page = finiteNumbers(value.page_size_mm, 2);
+  if (!id || !artifactHash || !sourceHash || sourceHash !== job.structure_source_sha256
+    || sourceHash !== resolution?.structure?.source?.sha256
+    || typeof value.structure_hash !== "string" || !/^sha256:[a-f0-9]{64}$/.test(value.structure_hash)
+    || value.structure_hash !== resolution.structure.structure_hash
+    || !page || page.some(size => size <= 0 || size > 1_000_000)
+    || !Array.isArray(value.faces) || value.faces.length !== 4 || !isRecord(value.choices)) return;
+  const points = (raw: unknown) => {
+    if (!Array.isArray(raw) || raw.length !== 4) return;
+    const corners = raw.map(point => finiteNumbers(point, 2));
+    if (corners.some(point => !point || point.some((px, axis) => px < -0.25 || px > page[axis] + 0.25))) return;
+    return corners;
+  };
+  const cap = points(value.top_points_mm);
+  if (!cap) return;
+  const faces = [];
+  for (const face of value.faces) {
+    if (!isRecord(face) || typeof face.id !== "string" || !/^rect-face-[a-f0-9]{16}$/.test(face.id)
+      || !Object.hasOwn(value.choices, face.id)) return;
+    const corners = points(face.points_mm);
+    if (!corners) return;
+    faces.push({ id: face.id, points_mm: corners });
+  }
+  if (new Set(faces.map(face => face.id)).size !== 4) return;
+  return { id, artifactHash, sourceHash, page, cap, faces };
+}
+
+function publicWhitePreview(job: MockupJob, resolution: StructureResolution | undefined) {
+  if (!isWhitePreviewHold(job, resolution)) return undefined;
+  if (resolution?.white_preview_checked !== true && !resolution?.white_preview) {
+    return mockupContainedRegularPath(job.id, job.source_path) && mockupContainedRegularPath(job.id, job.manifest_path)
+      ? { status: "check_required" as const } : undefined;
+  }
+  const candidate = whitePreviewCandidate(job, resolution);
+  if (!candidate) {
+    if (typeof resolution?.white_preview_problem === "string") return { status: "blocked" as const, message: resolution.white_preview_problem };
+    return undefined;
+  }
+  const request = job.white_preview_request?.candidate_id === candidate.id ? job.white_preview_request : undefined;
+  if (request?.status === "ready" && !whitePreviewInputs(job)) {
+    return { status: "blocked" as const, message: "原稿或印刷来源已变化，当前白底图需重新核对。" };
+  }
+  const urls = request?.status === "ready" ? {
+    front: `/api/mockups/${job.id}/white-preview/${request.id}/front`,
+    back: `/api/mockups/${job.id}/white-preview/${request.id}/back`,
+  } : undefined;
+  return {
+    status: request?.status ?? "available",
+    candidate_id: candidate.id,
+    front_face_id: request?.front_face_id,
+    message: request?.status === "failed" ? request.error : undefined,
+    image_url: mockupStructureArtworkPreviewPath(job) ? `/api/mockups/${job.id}/structure-preview` : undefined,
+    page_size_mm: candidate.page,
+    top_points_mm: candidate.cap,
+    faces: candidate.faces,
+    urls,
+  };
+}
+
+export function whitePreviewInputs(job: MockupJob) {
+  const resolution = readStructureResolution(job);
+  const candidate = whitePreviewCandidate(job, resolution);
+  if (!candidate) return;
+  const resolutionPath = mockupContainedRegularPath(job.id, job.structure_resolution_path);
+  const artwork = mockupContainedRegularPath(job.id, job.structure_artwork_path);
+  const source = mockupContainedRegularPath(job.id, job.source_path);
+  if (!resolutionPath || !artwork || !source || !structureSourceFileMatches(job, candidate.sourceHash)) return;
+  try {
+    if (sha256RegularFile(artwork, realpathSync(mockupJobDir(job.id)), UNFOLDED_BINARY_MAX_BYTES) !== candidate.artifactHash) return;
+  } catch { return; }
+  return { candidate, source, resolution: resolutionPath, artwork };
+}
+
+export function canCheckLegacyWhitePreview(job: MockupJob): boolean {
+  const resolution = readStructureResolution(job);
+  return publicWhitePreview(job, resolution)?.status === "check_required" && Boolean(currentStructureSourceHash(job, resolution));
+}
+
+function whitePreviewRequestValid(job: MockupJob): boolean {
+  const request = job.white_preview_request;
+  if (!request) return true;
+  if (!/^[a-f0-9]{32}$/.test(request.id) || !canonicalSourceHash(request.candidate_id)
+    || !/^rect-face-[a-f0-9]{16}$/.test(request.front_face_id)
+    || typeof request.created_at !== "string") return false;
+  switch (request.status) {
+    case "queued":
+      return job.status === "unsupported" && job.job_status === "waiting_input";
+    case "running":
+      return job.status === "unsupported" && job.job_status === "waiting_input"
+        && (request.worker_pid === undefined || Number.isSafeInteger(request.worker_pid) && request.worker_pid > 0);
+    case "failed":
+      return typeof request.error === "string";
+    case "ready":
+      return true;
+    default:
+      return false;
+  }
+}
+
+export function whitePreviewActive(job: MockupJob): boolean {
+  return job.white_preview_request?.status === "queued" || job.white_preview_request?.status === "running";
+}
+
+export function whitePreviewDirectory(jobId: string, requestId: string): string {
+  if (!/^[a-f0-9]{32}$/.test(requestId)) throw new Error("白底任务编号无效。");
+  return join(mockupJobDir(jobId), `.white-preview-${requestId}`);
+}
+
+export function whitePreviewPairReady(job: MockupJob, requestId: string): boolean {
+  const dir = whitePreviewDirectory(job.id, requestId);
+  return Object.values(WHITE_PREVIEW_FILENAMES).every(name => {
+    const image = verifiedMockupPng(job.id, join(dir, name));
+    return image?.width === 3000 && image.height === 3600;
+  });
+}
+
+export function whitePreviewDownload(job: MockupJob, requestId: string, shot: WhitePreviewShot): string | undefined {
+  const request = job.white_preview_request;
+  if (request?.status !== "ready" || request.id !== requestId) return;
+  const inputs = whitePreviewInputs(job);
+  if (!inputs || inputs.candidate.id !== request.candidate_id
+    || !inputs.candidate.faces.some(face => face.id === request.front_face_id)) return;
+  return mockupContainedRegularPath(job.id, join(whitePreviewDirectory(job.id, request.id), WHITE_PREVIEW_FILENAMES[shot]));
 }
 
 function flatPouchGeometry(job: MockupJob, resolution: StructureResolution | undefined) {
@@ -2372,6 +2531,7 @@ export function resetMockupForRetry(job: MockupJob): MockupJob {
   delete job.job_finished_at;
   delete job.job_pid;
   delete job.notify_job_id;
+  delete job.white_preview_check_pending;
   job.notify_sent = false;
   job.reclaim_count = 0;
   if (job.structure_engine === "v2" && job.structure_status !== "ready") {
@@ -2384,6 +2544,7 @@ export function resetMockupForRetry(job: MockupJob): MockupJob {
 export function deleteMockup(id: string): void {
   const job = loadMockup(id);
   if (!job) throw Object.assign(new Error("没有这单打样"), { status: 404 });
+  if (whitePreviewActive(job)) throw Object.assign(new Error("正在生成白底图，暂时不能删除。"), { status: 409 });
   if (printFaceRepairActive(job)) throw Object.assign(new Error("正在补印刷面，暂时不能删除。"), { status: 409 });
   if (unfoldedPrintActive(job)) throw Object.assign(new Error("正在做净版展开，暂时不能删除。"), { status: 409 });
   if (activeStructureConfirmations.has(id)) {

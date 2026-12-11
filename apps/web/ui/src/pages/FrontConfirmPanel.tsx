@@ -10,7 +10,7 @@ type Artwork = { image_url?: string; page_size_mm?: [number, number] };
 
 export function FrontConfirmPanel({ job, kind, maps, artwork, canConfirm, onConfirmed }: {
   job: MockupJob;
-  kind: "carton" | "flat-pouch";
+  kind: "carton" | "flat-pouch" | "white-preview";
   maps: readonly [FrontConfirmationMap, ...FrontConfirmationMap[]];
   artwork: Artwork;
   canConfirm: boolean;
@@ -18,7 +18,9 @@ export function FrontConfirmPanel({ job, kind, maps, artwork, canConfirm, onConf
 }) {
   const { message } = App.useApp();
   const [mapIndex, setMapIndex] = useState(0);
-  const [frontId, setFrontId] = useState("");
+  const preview = job.white_preview;
+  const previousFront = kind === "white-preview" && preview && "front_face_id" in preview ? preview.front_face_id : undefined;
+  const [frontId, setFrontId] = useState(previousFront ?? "");
   const [hiddenLayers, setHiddenLayers] = useState<Layer[]>([]);
   const [loadedImage, setLoadedImage] = useState("");
   const [failedImage, setFailedImage] = useState("");
@@ -27,6 +29,7 @@ export function FrontConfirmPanel({ job, kind, maps, artwork, canConfirm, onConf
   const submitLock = useRef(false);
 
   const flatPouch = kind === "flat-pouch";
+  const whitePreview = kind === "white-preview";
   const map = maps[mapIndex] ?? maps[0];
   const { image_url: image, page_size_mm: pageSize } = artwork;
   const artworkReady = Boolean(image && pageSize && loadedImage === image);
@@ -62,9 +65,11 @@ export function FrontConfirmPanel({ job, kind, maps, artwork, canConfirm, onConf
     setSubmitting(true);
     setSubmitError(undefined);
     try {
-      const next = await api.confirmMockupStructure(job.id, confirmation);
+      const next = "white_preview" in confirmation
+        ? await api.requestWhitePreview(job.id, confirmation.white_preview)
+        : await api.confirmMockupStructure(job.id, confirmation);
       onConfirmed(next);
-      message.success(flatPouch ? "已确认正面。" : "已选择正面，开始生成立体图。");
+      if (!whitePreview) message.success(flatPouch ? "已确认正面。" : "已选择正面，开始生成立体图。");
     } catch (error) {
       setSubmitError(structureConfirmationErrorCopy(error));
     } finally {
@@ -76,13 +81,15 @@ export function FrontConfirmPanel({ job, kind, maps, artwork, canConfirm, onConf
   return (
     <div className="structure-confirm structure-front-confirm">
       <InlineAlert role={canConfirm ? "note" : "alert"}>
-        {canConfirm ? "请选择需要 3D 打印的正面图" : "当前账号不能选择正面。"}
+        {canConfirm
+          ? whitePreview ? "请选择印有品名的正面。白底图以已核对的上盖朝上。" : "请选择需要 3D 打印的正面图"
+          : "当前账号不能选择正面。"}
       </InlineAlert>
       <div className="structure-confirm-layout">
         <div className="structure-map-shell structure-front-map-shell">
           <MockupZoomableArtwork label="查看包装展开图" sourceSize={{ width: map.viewBox[2], height: map.viewBox[3] }}>
             <svg className="structure-map" data-show-knife={!hiddenLayers.includes("knife")}
-              viewBox={map.viewBox.join(" ")} role="group" aria-label="包装展开图">
+              viewBox={map.viewBox.join(" ")} role="group" aria-label={whitePreview ? "印刷原稿与白底图可见盒面" : "包装展开图"}>
               {image && pageSize ? (
                 <image className="structure-map-artwork" data-visible={!hiddenLayers.includes("print")}
                   href={image} width={pageSize[0]} height={pageSize[1]} preserveAspectRatio="none"
@@ -154,7 +161,7 @@ export function FrontConfirmPanel({ job, kind, maps, artwork, canConfirm, onConf
             {submitError ? <Alert className="structure-confirm-error" type="error" showIcon title={submitError} />
               : canSelect ? <span role="status">{confirmation ? "已选正面" : "请选择产品正面"}</span> : null}
             <Button type="primary" disabled={!confirmation || !canSelect} loading={submitting} onClick={() => void submit()}>
-              {flatPouch ? "确认正面" : "生成立体图"}
+              {flatPouch ? "确认正面" : whitePreview ? "生成白底正背图" : "生成立体图"}
             </Button>
           </div>
         </div>

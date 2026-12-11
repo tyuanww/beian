@@ -764,10 +764,13 @@ def _detect_snap_lock_component(
     source_hash: str,
     tolerance: float,
     work_state: list[int],
-) -> SnapLockClosure | None:
+) -> tuple[SnapLockClosure | None, dict[str, Any] | None]:
     result = None
+    appearances: list[dict[str, Any] | None] = []
+    complete = True
     for lines in source_components:
         if work_state[0] >= MAX_PROPOSAL_WORK:
+            complete = False
             break
         if len(lines) < 12:
             continue
@@ -791,17 +794,28 @@ def _detect_snap_lock_component(
             )
             if len(candidates) < 4:
                 continue
-            diagnostic = detect_snap_lock_closure(candidates, polygons, tolerance)
-            if diagnostic is SnapLockClosure.FOLD_ORDER_REQUIRED:
-                return diagnostic
-            if diagnostic is not None:
+            diagnostic = detect_snap_lock_closure(candidates, polygons, tolerance, appearances=appearances)
+            if diagnostic is SnapLockClosure.FOLD_ORDER_REQUIRED or (result is None and diagnostic is not None):
                 result = diagnostic
         except TopologyError as error:
             if error.code != "structure_limit_exceeded":
                 raise
+            complete = False
         except BoxNetProposalLimitError:
-            continue
-    return result
+            complete = False
+    if complete and len(appearances) == 1 and appearances[0] is not None:
+        geometry = appearances[0]
+        geometry = {
+            **geometry,
+            "body": [_appearance_face(face) for face in geometry["body"]],
+            "cap": _appearance_face(geometry["cap"]),
+        }
+        return result, geometry
+    return result, None
+
+
+def _appearance_face(face: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: face[key] for key in ("id", "points", "transform")}
 
 
 def derive_rectangular_face_proposal(
@@ -847,11 +861,16 @@ def derive_rectangular_face_proposal(
         if net_proposals or not candidate_components:
             break
     if not net_proposals:
-        snap_lock = _detect_snap_lock_component(source_components, structure["source"]["sha256"], tolerance, work_state)
+        snap_lock, appearance = _detect_snap_lock_component(source_components, structure["source"]["sha256"], tolerance, work_state)
         if snap_lock is SnapLockClosure.FOLD_ORDER_REQUIRED:
+            if appearance and not stroke_proposal_clears_face_interiors(
+                structure, [face["points"] for face in appearance["body"]],
+            ):
+                appearance = None
             raise TopologyError(
                 snap_lock.value,
                 "识别到四片插扣封口。请先确认插扣片的叠放顺序。",
+                details={"white_preview_geometry": appearance} if appearance is not None else None,
             )
         if snap_lock is SnapLockClosure.OPPOSITE_CLOSURE_UNVERIFIED:
             raise TopologyError(

@@ -76,10 +76,12 @@ from structure_v2 import (  # noqa: E402
     resolve_structure,
     stroke_proposal_clears_face_interiors,
 )
-from structure_v2.artwork import render_flat_pouch_faces, validate_proposal_artwork  # noqa: E402
+from structure_v2.artwork import render_flat_pouch_faces, render_white_preview_faces, validate_proposal_artwork  # noqa: E402
 from structure_v2.factory_layers import flat_pouch_hint, is_print_or_process_plate_layer_name  # noqa: E402
 from structure_v2.flat_pouch import FLAT_POUCH_OUTLINE_UNVERIFIED  # noqa: E402
 from structure_v2.deboss import DebossTextures, render_deboss_textures, supports_deboss  # noqa: E402
+from structure_v2.snap_lock import SnapLockClosure  # noqa: E402
+from structure_v2.white_preview import SCHEMA as WHITE_PREVIEW_SCHEMA, bind_native_artwork, candidate_id as white_preview_candidate_id  # noqa: E402
 from render_contract import (  # noqa: E402
     RenderContractError,
     apply_blender_result,
@@ -91,6 +93,7 @@ from render_contract import (  # noqa: E402
     v1_diagnostic_render,
     validate_job_asset_contract,
     validate_job_output_contract,
+    white_preview_render_plan,
 )
 from white_background import png_bytes_over_white  # noqa: E402
 from blender_process import BlenderProcessError, run_bounded_blender  # noqa: E402
@@ -1453,6 +1456,147 @@ def _bound_deboss_plate(
         return None
 
 
+def _legacy_project_file(path: Path) -> Path:
+    if not path.is_file() or path.resolve() != path or path.stat().st_size == 0:
+        raise ValueError("旧预检文件缺失或位置不符")
+    return path
+
+
+def _legacy_native_result(
+    artwork: Path, sidecar: Path, source: Path, source_sha256: str, print_layers: list[str],
+    assignments: Mapping[str, Any], proposal_layers: list[str] | None,
+) -> dict[str, Any] | None:
+    native = artwork.parent
+    input_path = _legacy_project_file(native / "illustrator_input.json")
+    result_path = _legacy_project_file(native / "illustrator_result.json")
+    request, result = load_json(input_path), load_json(result_path)
+    if not isinstance(request, dict) or not isinstance(result, dict):
+        return None
+    attempt_id = request.get("attempt_id")
+    if (
+        not isinstance(attempt_id, str)
+        or not re.fullmatch(r"[a-f0-9]{32}", attempt_id)
+        or result.get("attempt_id") != attempt_id
+        or result.get("success") is not True
+        or request.get("request_kind", "structure") != "structure"
+        or request.get("mixed_dieline_only")
+        or request.get("result_json") != str(result_path)
+        or request.get("source_sha256") != source_sha256
+        or result.get("source_sha256", source_sha256) != source_sha256
+        or request.get("print_layers") != print_layers
+        or request.get("semantic_assignments", {}) != assignments
+        or (proposal_layers is not None and request.get("proposal_layers") != proposal_layers)
+    ):
+        return None
+    paths = {
+        "source_ai": source,
+        "structure_json": sidecar,
+        "print_pdf": artwork,
+        "full_pdf": _legacy_project_file(native / "full.pdf"),
+    }
+    return result if all(request.get(key) == result.get(key) == str(path) for key, path in paths.items()) else None
+
+
+def _same_preview_pixels(published: Path, rendered: Path) -> bool:
+    with Image.open(published, formats=["PNG"]) as left, Image.open(rendered, formats=["PNG"]) as right:
+        if left.size != right.size or left.width * left.height > MAX_RASTER_PIXELS:
+            return False
+        for y in range(0, left.height, 128):
+            strip = (0, y, left.width, min(y + 128, left.height))
+            if left.crop(strip).convert("RGBA").tobytes() != right.crop(strip).convert("RGBA").tobytes():
+                return False
+        return True
+
+
+def _legacy_artwork_sha256(
+    previous: dict[str, Any], source_sha256: str, artwork: Path, preview: Path,
+) -> str | None:
+    deboss = previous.get("deboss_plate")
+    if isinstance(deboss, dict) and "artwork_sha256" in deboss:
+        digest = file_sha256(artwork)
+        return digest if deboss.get("source_sha256") == source_sha256 and deboss["artwork_sha256"] == digest else None
+    with tempfile.TemporaryDirectory(prefix="legacy-white-preview-") as directory:
+        rendered = render_pdf_thumbnail(artwork, Path(directory), width_px=5_600)
+        if not _same_preview_pixels(preview, rendered):
+            return None
+    return file_sha256(artwork)
+
+
+def _white_preview_fields(
+    resolution: ResolutionResult, export: Mapping[str, Any] | None, source: Path, source_sha256: str,
+    artwork: Path, print_layers: list[str], *, artwork_sha256: str | None = None,
+) -> dict[str, Any]:
+    fields: dict[str, Any] = {"white_preview_checked": True}
+    if resolution.white_preview_geometry is None or resolution.structure is None:
+        return fields
+    candidate, problem = bind_native_artwork(
+        resolution.white_preview_geometry, resolution.structure, export,
+        source, source_sha256, artwork, artwork_sha256 or file_sha256(artwork), print_layers,
+    )
+    if candidate is not None:
+        fields["white_preview"] = candidate
+    elif problem is not None:
+        fields["white_preview_problem"] = problem
+    return fields
+
+
+def _reuse_legacy_white_preview(
+    source: Path, source_sha256: str, project: Path, job_dir: Path, code: str, print_layers: list[str],
+    product: Mapping[str, Any],
+) -> None:
+    if not re.fullmatch(r"[a-f0-9]{8}", code) or project != job_dir / code or not source.is_relative_to(job_dir):
+        return
+    hold_code = SnapLockClosure.FOLD_ORDER_REQUIRED.value
+    try:
+        resolution_path = _legacy_project_file(project / "structure_resolution.json")
+        previous = load_json(resolution_path)
+        if not isinstance(previous, dict) or previous.get("status") != "unsupported" or previous.get("code") != hold_code:
+            return
+        saved = previous.get("structure")
+        if not isinstance(saved, dict) or load_structure(saved)["source"]["sha256"] != source_sha256:
+            return
+        artwork = _legacy_project_file(project / "illustrator_semantic" / "artwork.pdf")
+        sidecar = _legacy_project_file(project / "illustrator_semantic" / "structure.json")
+        preview = _legacy_project_file(project / "structure_preview" / "artwork.png")
+        export = _legacy_native_result(
+            artwork, sidecar, source, source_sha256, print_layers,
+            product.get("semantic_assignments") or {}, product.get("proposal_layers"),
+        )
+        if export is None:
+            return
+        resolution = resolve_structure(source, sidecar=sidecar)
+        if (
+            resolution.status != "unsupported"
+            or resolution.code != hold_code
+            or resolution.structure is None
+            or resolution.structure["structure_hash"] != saved.get("structure_hash")
+        ):
+            return
+        artwork_sha256 = _legacy_artwork_sha256(previous, source_sha256, artwork, preview)
+        if artwork_sha256 is None:
+            return
+    except (OSError, ValueError, PipelineError):
+        return
+    previous.pop("white_preview", None)
+    previous.pop("white_preview_problem", None)
+    previous.update(_white_preview_fields(
+        resolution, export, source, source_sha256, artwork, print_layers, artwork_sha256=artwork_sha256,
+    ))
+    save_json(resolution_path, previous)
+    raise PipelineHold(
+        status=resolution.status,
+        code=hold_code,
+        message=resolution.message or "包装结构需要人工确认。",
+        resolution_path=resolution_path,
+        details={
+            "artwork_pdf": str(artwork),
+            "artwork_preview": str(preview),
+            "structure_sidecar": str(sidecar),
+            "source_sha256": source_sha256,
+        },
+    )
+
+
 def _resolve_mixed_dieline(
     source: Path,
     export: dict[str, Any],
@@ -1549,6 +1693,8 @@ def preflight_product_v2(
     output_root: Path,
     force: bool,
     illustrator_config: dict[str, Any],
+    *,
+    reuse_legacy_white_preview: bool = False,
 ) -> dict[str, Any]:
     started = time.perf_counter()
     source = resolve_from(manifest_dir, product["source_ai"])
@@ -1571,6 +1717,10 @@ def preflight_product_v2(
     structure_sidecar = resolve_from(manifest_dir, sidecar_value) if sidecar_value else None
     artwork_value = product.get("artwork_pdf")
     artwork_pdf = resolve_from(manifest_dir, artwork_value) if artwork_value else None
+    if reuse_legacy_white_preview and not sidecar_value and not artwork_value and not source_rescan:
+        _reuse_legacy_white_preview(
+            source, source_sha256, project_dir, manifest_dir, code, template.get("print_layers") or [], product,
+        )
     illustrator_result: dict[str, Any] | None = None
     attempt = None
     if artwork_pdf is None:
@@ -1689,6 +1839,12 @@ def preflight_product_v2(
         resolution_payload["deboss_plate"] = deboss_plate
     if input_candidates is not None:
         resolution_payload["input_candidates"] = input_candidates
+    if resolution.code == SnapLockClosure.FOLD_ORDER_REQUIRED.value:
+        resolution_payload.update(_white_preview_fields(
+            resolution,
+            illustrator_result if mixed is None else None, source, source_sha256,
+            artwork_pdf, template.get("print_layers") or [],
+        ))
     save_json(resolution_path, resolution_payload)
     if attempt is not None:
         attempt.record_resolution(resolution)
@@ -1885,6 +2041,8 @@ def preflight_product(
     force: bool,
     illustrator_config: dict[str, Any],
     force_illustrator: bool,
+    *,
+    reuse_legacy_white_preview: bool = False,
 ) -> dict[str, Any]:
     if product.get("structure_engine") == "v2":
         return preflight_product_v2(
@@ -1893,6 +2051,7 @@ def preflight_product(
             output_root,
             force,
             illustrator_config,
+            reuse_legacy_white_preview=reuse_legacy_white_preview,
         )
     started = time.perf_counter()
     source = resolve_from(manifest_dir, product["source_ai"])
@@ -2152,6 +2311,41 @@ def write_review_cards(job: dict[str, Any]) -> None:
         outputs[dest_key] = str(dest)
 
 
+def _run_still_process(
+    blender_executable: Path, snapshot_path: Path, log_path: Path, code: str,
+    capture_deadline: float | None = None,
+) -> None:
+    command = [
+        str(blender_executable),
+        "--background",
+        "--factory-startup",
+        "--python-exit-code", "1",
+        "--python",
+        str(BLENDER_SCRIPT),
+        "--",
+        str(snapshot_path),
+    ]
+    if capture_deadline is None:
+        process = subprocess.run(command, capture_output=True, text=True)
+        log_path.write_text(process.stdout + "\n" + process.stderr, encoding="utf-8")
+    else:
+        try:
+            captured = run_bounded_blender(command, deadline=capture_deadline)
+        except BlenderProcessError as error:
+            log_path.write_bytes(error.output)
+            raise PipelineError("Blender 超过候选执行预算", cause=error.cause,
+                                fix="保留旧成片，查看本轮有界日志并检查渲染资源") from error
+        log_path.write_bytes(captured.stdout)
+        process = subprocess.CompletedProcess(command, captured.returncode,
+                                              captured.stdout.decode("utf-8", errors="replace"), "")
+    if process.returncode != 0:
+        raise PipelineError(f"Blender任务失败：{code}，日志={log_path}")
+    # EEVEE can return zero while dropping shadow pages. Never publish that
+    # output as successful; retain the complete log for resource diagnosis.
+    if re.search(r"shadow\s+buffer\s+full|阴影缓冲(?:区)?(?:已)?满", process.stdout + "\n" + process.stderr, re.IGNORECASE):
+        raise PipelineError(f"render_shadow_pool_exhausted: 阴影资源不足，请检查渲染预算；日志={log_path}")
+
+
 def run_blender_job(
     job: dict[str, Any],
     blender_executable: Path,
@@ -2190,39 +2384,10 @@ def run_blender_job(
             snapshot_payload, snapshot_studio_adjustment
         )
         save_json(snapshot_path, snapshot_payload)
-        blender_job_arg = str(snapshot_path)
         started = time.perf_counter()
         project_dir = Path(job["project_dir"])
         log_path = project_dir / "blender.log"
-        command = [
-            str(blender_executable),
-            "--background",
-            "--factory-startup",
-            "--python-exit-code", "1",
-            "--python",
-            str(BLENDER_SCRIPT),
-            "--",
-            blender_job_arg,
-        ]
-        if capture_deadline is None:
-            process = subprocess.run(command, capture_output=True, text=True)
-            log_path.write_text(process.stdout + "\n" + process.stderr, encoding="utf-8")
-        else:
-            try:
-                captured = run_bounded_blender(command, deadline=capture_deadline)
-            except BlenderProcessError as error:
-                log_path.write_bytes(error.output)
-                raise PipelineError("Blender 超过候选执行预算", cause=error.cause,
-                                    fix="保留旧成片，查看本轮有界日志并检查渲染资源") from error
-            log_path.write_bytes(captured.stdout)
-            process = subprocess.CompletedProcess(command, captured.returncode,
-                                                  captured.stdout.decode("utf-8", errors="replace"), "")
-        if process.returncode != 0:
-            raise PipelineError(f"Blender任务失败：{job['code']}，日志={log_path}")
-        # EEVEE can return zero while dropping shadow pages. Never publish that
-        # output as successful; retain the complete log for resource diagnosis.
-        if re.search(r"shadow\s+buffer\s+full|阴影缓冲(?:区)?(?:已)?满", process.stdout + "\n" + process.stderr, re.IGNORECASE):
-            raise PipelineError(f"render_shadow_pool_exhausted: 阴影资源不足，请检查渲染预算；日志={log_path}")
+        _run_still_process(blender_executable, snapshot_path, log_path, job["code"], capture_deadline)
         # 静帧保持 RGBA 产品层。白底由打样单合成；PPT/PDF 导出时再铺白。
         if bool(job.get("render", {}).get("exact_white_background", True)):
             for key in ("front_right", "back_left"):
@@ -2817,6 +2982,105 @@ def all_output_files_exist(job: dict[str, Any], generate_ppt: bool) -> bool:
     return all(outputs.get(key) and Path(outputs[key]).is_file() for key in keys)
 
 
+def _claim_white_preview(attempt: Path) -> None:
+    staged = attempt / f".worker-claim-{uuid.uuid4().hex}.json"
+    try:
+        save_json(staged, {"status": "running", "pid": os.getpid()})
+        os.link(staged, attempt / "worker-claim.json")
+    except FileExistsError as error:
+        raise PipelineError("本次白底任务已被回收或领取。") from error
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def run_white_preview(request_path: Path) -> dict[str, Any]:
+    request = load_json(request_path)
+    attempt = request_path.parent
+    root = attempt.parent
+    if not re.fullmatch(r"\.white-preview-[a-f0-9]{32}", attempt.name):
+        raise PipelineError("白底任务目录无效。")
+    _claim_white_preview(attempt)
+    if not re.fullmatch(r"[a-f0-9]{64}", str(request.get("candidate_id"))):
+        raise PipelineError("白底候选无效。")
+    inputs = [Path(str(request.get(key, ""))).resolve() for key in ("source", "resolution", "artwork")]
+    if any(not path.is_file() or not path.is_relative_to(root) for path in inputs):
+        raise PipelineError("白底任务缺少当前稿件文件。")
+    source, resolution_path, artwork = inputs
+    resolution = load_json(resolution_path)
+    candidate = resolution.get("white_preview")
+    if not isinstance(candidate, dict):
+        raise PipelineError("这单没有可用的白底候选。")
+    facts = {key: value for key, value in candidate.items() if key != "id"}
+    binding = {
+        "schema": WHITE_PREVIEW_SCHEMA,
+        "candidate_id": request["candidate_id"],
+        "front_face_id": request["front_face_id"],
+    }
+    if (
+        resolution.get("status") != "unsupported"
+        or resolution.get("code") != "structure_snap_lock_fold_order_required"
+        or candidate.get("schema") != WHITE_PREVIEW_SCHEMA
+        or candidate.get("id") != binding["candidate_id"]
+        or white_preview_candidate_id(facts) != binding["candidate_id"]
+        or resolution.get("structure", {}).get("source", {}).get("sha256") != file_sha256(source)
+        or candidate.get("source_sha256") != resolution["structure"]["source"]["sha256"]
+        or candidate.get("structure_hash") != resolution["structure"].get("structure_hash")
+        or candidate.get("artwork_sha256") != file_sha256(artwork)
+    ):
+        raise PipelineError("白底候选或稿件已变化，请刷新后重试。")
+    mapping = candidate["choices"].get(binding["front_face_id"])
+    if not isinstance(mapping, dict):
+        raise PipelineError("请选择当前白底候选中的正面。")
+    plan = white_preview_render_plan(mapping["dimensions_mm"], binding["candidate_id"], request["profile_id"])
+    blender = request.get("blender_executable") or os.environ.get("BLENDER_EXECUTABLE") or shutil.which("blender")
+    blender_executable = Path(blender or "blender")
+    if not blender_executable.is_file():
+        raise PipelineError("找不到 Blender，无法生成白底图。")
+    sampling = plan["sampling"]
+    asset_dir = attempt / "assets"
+    sizes = render_white_preview_faces(
+        artwork, mapping, asset_dir,
+        raster_width_px=int(sampling["legacy_raster_width_px"]),
+        minimum_face_pixels_per_mm=float(sampling["minimum_face_pixels_per_mm"]),
+        max_raster_pixels=int(sampling["maximum_face_pixels"]),
+        sampling_strategy=sampling["strategy"],
+        face_target_pixels_per_mm=plan.get("preferred_face_pixels_per_mm", sampling["per_face_target_pixels_per_mm"]),
+        projection=plan.get("projection"),
+    )
+    outputs = {
+        "front_right": str(attempt / "front_right_white.png"),
+        "back_left": str(attempt / "back_left_white.png"),
+    }
+    job = {
+        "white_preview": binding,
+        "execution_nonce": uuid.uuid4().hex,
+        "code": root.name,
+        "source_ai": str(source),
+        "project_dir": str(attempt),
+        "dimensions_mm": mapping["dimensions_mm"],
+        "assets": {role: str(asset_dir / f"panel_{role}.png") for role in sizes},
+        "outputs": outputs,
+    }
+    _apply_render_plan(job, plan)
+    receipt_path = attempt / "white_preview_result.json"
+    snapshot_path = attempt / "blender_input.json"
+    save_json(snapshot_path, job)
+    try:
+        _run_still_process(blender_executable, snapshot_path, attempt / "blender.log", job["code"])
+        if load_json(receipt_path) != {"white_preview": binding, "execution_nonce": job["execution_nonce"]}:
+            raise PipelineError("白底图与本次任务不符。")
+        for value in outputs.values():
+            with Image.open(value) as image:
+                if image.format != "PNG" or image.mode != "RGBA" or image.size != (3000, 3600):
+                    raise PipelineError("白底图格式或尺寸无效。")
+                image.verify()
+    finally:
+        snapshot_path.unlink(missing_ok=True)
+        receipt_path.unlink(missing_ok=True)
+        shutil.rmtree(asset_dir, ignore_errors=True)
+    return {"white_preview": binding, "outputs": outputs}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="AI包装稿并行3D/PPT生产流水线")
     parser.add_argument("manifest", type=Path, help="任务清单JSON")
@@ -2838,7 +3102,14 @@ def main() -> int:
         action="store_true",
         help="跳过 Illustrator，用已有 resolved 和贴图重渲棚",
     )
+    parser.add_argument("--white-preview", action="store_true", help="只生产经核对的白底正背图")
+    parser.add_argument("--reuse-legacy-white-preview", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.white_preview:
+        request_path = args.manifest.expanduser().resolve()
+        result = run_white_preview(request_path)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
 
     pipeline_started = time.perf_counter()
     manifest_path = args.manifest.expanduser().resolve()
@@ -2893,6 +3164,7 @@ def main() -> int:
             args.force,
             illustrator_config,
             args.force_illustrator,
+            reuse_legacy_white_preview=args.reuse_legacy_white_preview and args.preflight_only and len(products) == 1,
         )
         for product in products
     ]

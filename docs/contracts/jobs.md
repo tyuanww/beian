@@ -74,6 +74,12 @@ UI 等待：`shouldShowWaitCard`（`queued` | `running` | `comparing`；`done`/`
 | `ou_ABC123456` | 人名 |
 <!-- /contract-samples -->
 
+## 插扣底白底图队列
+
+`POST /api/mockups/:id/white-preview` 接收已有候选的 `candidate_id` 和 `front_face_id`，以 `kind: "render"` 提交。原单经办人或管理员须有 `confirm_structure`。同一候选与正面在途或成功时复用当前请求。单次请求占一个现有 Blender 槽次。原单独立保存排队、运行、就绪或失败，详情可刷新恢复。活动期间限制删除和结构确认。进程中断后先核对实际进程归属，退出后才能重新提交。
+
+之前已停在插扣底待确认的旧单可用 `kind: "check"` 在原单按保存的原稿执行当前预检。原单同次原生 Illustrator 导出和已发布预览的来源核对通过时，复用印刷 PDF 与结构侧车。证据不足时走当前普通预检。已有白底检查结果时关闭此入口。白底作业完成后主作业仍保留该轮完整结构诊断。读取权限沿用团队共享打样详情。
+
 ## 补印刷面持久队列
 
 `POST /api/mockups/:id/print-faces` 保持既有 create 权限与团队共享范围。首次入队由 jobs 写 `print_faces_request`，立即返回 202；同单在途请求返回既有工作，跨单进入同一打样执行槽串行等待。成片 `status=done`、既有图片和下载保持；公开详情只给 `print_faces_repair.status/error`，不返回 PID、源稿哈希、尝试身份或私有路径。已经完整且成功的请求返回 200，不重复切面。

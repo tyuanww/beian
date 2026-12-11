@@ -2951,6 +2951,30 @@ html[data-theme="dark"] .notes.is-float {
   justify-content: flex-end;
 }
 
+.mockup-white-preview-pair {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr));
+  gap: 16px;
+}
+
+.mockup-white-preview-pair figure {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  margin: 0;
+  padding: 16px;
+  border: 1px solid rgba(128, 88, 152, 0.18);
+  border-radius: 22px;
+}
+
+.mockup-white-preview-pair img {
+  display: block;
+  inline-size: 100%;
+  block-size: auto;
+  max-block-size: 60dvh;
+  object-fit: contain;
+}
+
 .structure-confirm {
   display: grid;
   gap: 16px;

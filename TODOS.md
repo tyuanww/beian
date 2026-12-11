@@ -6,6 +6,8 @@
 
 ## 当前打样收尾
 
+- [ ] **插扣底原单白底图的杭州验收。** 本地已用真稿验证旧单复用导出、选正面和下载两张 3000 × 3600 PNG。杭州待复验同单核对与下载，并验证印刷稿缺少可见工艺时仍会拦住出图。完整成盒继续按真实稿矩阵核验封口结构。[成片合同](docs/contracts/packaging-presentation.md) · [结构合同](docs/contracts/packaging-structure.md)
+
 - [ ] **历史打样状态与分页的线上验收。** 本地已验证六个轮廓但无法成盒的稿件显示生成失败，旧版中断单可提交正面并进入队列。杭州发版后按同一作业 ID 核对历史、看板与详情，再核对两个看板翻页。真稿渲染另留相应验收证据。[界面合同](docs/contracts/interface.md#看板与打样状态)
 
 2026-11-25 已核实杭州生产为 **0.31.1.34**。合并提交 `87b10e181e418772a55ed93421853f1fb48716ad`。杭州发布、Illustrator 身份检查、Blender 质量门和公网版本均已核对。[PR #56](https://github.com/tyuanww/beian/pull/56) · [杭州发布](https://github.com/tyuanww/beian/actions/runs/45552881613)
