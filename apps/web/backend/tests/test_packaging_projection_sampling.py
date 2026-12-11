@@ -355,6 +355,7 @@ def test_production_registry_does_not_register_projection_profile():
         "packshot-f-v1",
         "packshot-carton-geometry-v1",
         "packshot-framing-v1",
+        "packshot-framing-v2",
     ]
 
 

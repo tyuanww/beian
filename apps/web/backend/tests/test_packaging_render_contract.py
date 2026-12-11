@@ -14,6 +14,7 @@ PACKAGING = Path(__file__).resolve().parents[4] / "workers" / "packaging"
 CONTRACT_PATH = PACKAGING / "render_contract.py"
 REGISTRY_PATH = PACKAGING / "profiles" / "render-profiles.v1.json"
 PRE_FRAMING_REGISTRY = REGISTRY_PATH.parent / "history" / "pre-framing.v1.json"
+PRE_SHADOW_POOL_REGISTRY = REGISTRY_PATH.parent / "history" / "pre-shadow-pool.v1.json"
 CURRENT_TEMPLATE = PACKAGING / "templates" / "flower_box_47_5x47_5x177_5.json"
 FACES = ("front", "right", "back", "left", "top", "bottom")
 
@@ -85,6 +86,7 @@ def test_registry_loads_strict_profiles_and_capability_matrix():
         "packshot-f-v1",
         "packshot-carton-geometry-v1",
         "packshot-framing-v1",
+        "packshot-framing-v2",
     ]
     assert all(
         profile["profile_sha256"] == contract.profile_declared_sha256(profile)
@@ -99,6 +101,7 @@ def test_registry_loads_strict_profiles_and_capability_matrix():
         "packshot-f-v1",
         "packshot-carton-geometry-v1",
         "packshot-framing-v1",
+        "packshot-framing-v2",
     ]
     assert matrix["pouch_thin_card_v1"] == [
         {
@@ -110,6 +113,13 @@ def test_registry_loads_strict_profiles_and_capability_matrix():
         },
         {
             "profile_id": "packshot-framing-v1",
+            "substrate_profile": "white-card-default-v1",
+            "finish_profile": "none",
+            "studio_profile": "legacy-fixed-three-area-v0",
+            "preview_fidelity": "thin_card",
+        },
+        {
+            "profile_id": "packshot-framing-v2",
             "substrate_profile": "white-card-default-v1",
             "finish_profile": "none",
             "studio_profile": "legacy-fixed-three-area-v0",
@@ -130,17 +140,34 @@ def test_pinned_historical_spec_replays_without_resigning():
     assert current["registry_sha256"] != before["registry_sha256"]
 
 
-def test_pre_framing_plans_replay_with_their_original_identity():
+@pytest.mark.parametrize(
+    "historical_path, historical_sha256, eol",
+    [
+        (PRE_FRAMING_REGISTRY, "sha256:3c5d2787afe1f25811a5c066c36fc2b09cc2f98c52e201a051fe111203ca26e6", b"\n"),
+        (PRE_SHADOW_POOL_REGISTRY, "sha256:5182a72f66a134cc84619113af431524e627252e91909fa91f4022d5c22a07c6", b"\n"),
+        (PRE_SHADOW_POOL_REGISTRY, "sha256:ce3737f44df3574482c5d63bc0ca785606594fad35d45a12b83063f5a27df5bd", b"\r\n"),
+    ],
+    ids=["pre-framing", "pre-shadow-pool-lf", "pre-shadow-pool-crlf"],
+)
+def test_historical_plans_replay_with_their_original_identity(
+    tmp_path: Path, historical_path: Path, historical_sha256: str, eol: bytes
+):
     contract = contract_module()
-    historical = contract.load_profile_registry(PRE_FRAMING_REGISTRY)
-    current = contract.validate_registry_update(PRE_FRAMING_REGISTRY, REGISTRY_PATH)
+    checkout = tmp_path / historical_path.name
+    checkout.write_bytes(historical_path.read_bytes().replace(b"\n", eol))
+    historical = contract.load_profile_registry(checkout)
+    current = contract.validate_registry_update(checkout, REGISTRY_PATH)
+    assert historical["registry_sha256"] == historical_sha256
     assert historical["registry_sha256"] != current["registry_sha256"]
+    jobs_by_family = {"rectangular_carton_v1": carton_job(), "pouch_thin_card_v1": pouch_job()}
     historical_jobs = [
-        (profile_id, carton_job()) for profile_id in historical["profiles"]
-    ] + [("compat-legacy-v0", pouch_job())]
+        (profile_id, jobs_by_family[family])
+        for profile_id, profile in historical["profiles"].items()
+        for family in profile["geometry"]
+    ]
     for profile_id, structure in historical_jobs:
         old_plan = contract.render_plan_for_new_job(
-            structure, profile_id, registry_path=PRE_FRAMING_REGISTRY
+            structure, profile_id, registry_path=checkout
         )
         persisted = {
             **structure,
@@ -158,28 +185,36 @@ def test_pre_framing_plans_replay_with_their_original_identity():
 
 
 @pytest.mark.parametrize("create_job", [carton_job, pouch_job], ids=["carton", "pouch"])
-def test_default_template_selects_projected_framing_for_both_families(create_job):
+def test_default_template_increases_only_shadow_pool_for_both_families(create_job):
     contract = contract_module()
     template = json.loads(CURRENT_TEMPLATE.read_text(encoding="utf-8"))
-    assert template["render_profile_id"] == "packshot-framing-v1"
+    assert template["render_profile_id"] == "packshot-framing-v2"
     structure = create_job()
-    plan = contract.render_plan_for_new_job(structure, template["render_profile_id"])
-    legacy = contract.render_plan_for_new_job(structure, "compat-legacy-v0")
-    assert plan["spec"]["shots"] == {
-        **legacy["spec"]["shots"],
-        "camera_mode": "projected-fit-v1",
-        "camera_ortho_scale_mm": None,
-    }
-    legacy_render = dict(legacy["render"])
-    assert legacy_render.pop("camera_ortho_scale_mm") == 224.0
-    assert plan["render"] == legacy_render
-    for section in ("geometry", "material", "color", "sampling", "outputs"):
-        assert plan["spec"][section] == legacy["spec"][section]
-    assert (
-        plan["identity"]["render_profile_sha256"]
-        != legacy["identity"]["render_profile_sha256"]
+    output_request = template.get("output_request")
+    plan = contract.render_plan_for_new_job(structure, template["render_profile_id"], output_request)
+    previous = contract.render_plan_for_new_job(
+        structure, "packshot-framing-v1", output_request, registry_path=PRE_SHADOW_POOL_REGISTRY
     )
-    assert plan["fingerprint_token"] != legacy["fingerprint_token"]
+    assert plan["spec"]["shots"]["camera_mode"] == "projected-fit-v1"
+    assert all(plan["identity"][key] != value for key, value in previous["identity"].items())
+    assert plan["fingerprint_token"] != previous["fingerprint_token"]
+    assert plan == {
+        **previous,
+        "spec": {
+            **previous["spec"],
+            "registry_sha256": plan["identity"]["render_registry_sha256"],
+            "render_contract_hash": plan["identity"]["render_contract_hash"],
+            "renderer": {
+                **previous["spec"]["renderer"],
+                "profile": "packshot-framing-v2",
+                "profile_sha256": plan["identity"]["render_profile_sha256"],
+                "shadow_pool_size_mb": 1024,
+            },
+        },
+        "render": {**previous["render"], "shadow_pool_size_mb": 1024},
+        "identity": plan["identity"],
+        "fingerprint_token": plan["fingerprint_token"],
+    }
 
 
 def test_projected_framing_rejects_a_fixed_ortho_scale(tmp_path: Path):
@@ -230,9 +265,9 @@ def test_historical_file_tamper_and_current_profile_drift_rejected(monkeypatch):
     pinned = historical["registry_sha256"]
     bad = deepcopy(historical)
     bad["registry_sha256"] = "sha256:" + "f" * 64
-    monkeypatch.setattr(contract, "load_profile_registry", lambda *_: bad)
+    monkeypatch.setattr(contract, "_load_profile_registry", lambda *_, **__: bad)
     assert_error(contract, "render_contract_invalid", lambda: contract._registry_for_persisted_identity(pinned, current))
-    monkeypatch.setattr(contract, "load_profile_registry", lambda *_: historical)
+    monkeypatch.setattr(contract, "_load_profile_registry", lambda *_, **__: historical)
     current["profiles"]["compat-legacy-v0"]["material"]["roughness"] = 0.99
     assert_error(contract, "render_contract_invalid", lambda: contract._registry_for_persisted_identity(pinned, current))
 
