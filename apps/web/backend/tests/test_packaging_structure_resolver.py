@@ -148,6 +148,84 @@ def rectangle_stroke_payload(
     return payload
 
 
+def snap_lock_stroke_payload(
+    *, notched=True, shortened=False, missing_side=False, detached=False, mirrored=False, top_cap_depth=40,
+    both_ends=False,
+) -> dict:
+    panel_x = (10, 90, 130, 210, 250)
+    panels = [(f"body-{index}", (left, 50, right, 120))
+              for index, (left, right) in enumerate(zip(panel_x, panel_x[1:]))]
+    if not both_ends:
+        panels.append(("cap", (10, 50 - top_cap_depth, 90, 50)))
+    payload = rectangle_stroke_payload(panels)
+    vertices = {(vertex["x"], vertex["y"]): vertex["id"] for vertex in payload["vertices"]}
+    reach = 12 if shortened else 28
+    major_flap = [(0, 0), (0, reach), (20, reach), (20, reach - 10),
+                  (40, reach - 10), (40, reach), (80, reach), (80, 0)]
+    if not notched:
+        notch_area = (40 - 20) * 10
+        rectangular_reach = reach - notch_area / (panel_x[1] - panel_x[0])
+        major_flap = [(0, 0), (0, rectangular_reach), (80, rectangular_reach), (80, 0)]
+    side_flap = [(0, 0), (6, 15), (34, 15), (40, 0)]
+    ends = ((50, -1), (120, 1)) if both_ends else ((120, 1),)
+    for hinge, direction in ends:
+        for index, left in enumerate(panel_x[:-1]):
+            if missing_side and index == 3:
+                continue
+            floating = detached and index == 3
+            offset = 1 if floating else 0
+            flap = side_flap if index % 2 else major_flap
+            points = [(left + x, hinge + direction * (y + offset)) for x, y in flap]
+            if floating:
+                points.append(points[0])
+            for x, y in points:
+                if (x, y) not in vertices:
+                    identity = f"snap-lock-v-{len(vertices)}"
+                    vertices[x, y] = identity
+                    payload["vertices"].append({"id": identity, "x": x, "y": y})
+            for start, end in zip(points, points[1:]):
+                payload["edges"].append({
+                    "id": f"snap-lock-e-{len(payload['edges'])}",
+                    "start": vertices[start], "end": vertices[end], "assignment": "cut",
+                })
+    payload["source"]["page_size"][1] = 160
+    if mirrored:
+        for vertex in payload["vertices"]:
+            vertex["x"] = 260 - vertex["x"]
+    return payload
+
+
+def test_stroke_proposal_reports_complete_snap_lock_without_publishing_a_net():
+    for mirrored in (False, True):
+        result = resolve_structure_payload(snap_lock_stroke_payload(mirrored=mirrored))
+        assert result.code == "structure_snap_lock_fold_order_required"
+        assert result.status == "unsupported"
+        assert result.resolved is None
+        assert not (result.topology or {}).get("net_proposals")
+
+
+def test_stroke_proposal_keeps_incomplete_or_unnotched_snap_lock_as_missing():
+    for variant in ({"shortened": True}, {"notched": False}, {"missing_side": True}, {"detached": True}):
+        result = resolve_structure_payload(snap_lock_stroke_payload(**variant))
+        assert result.code == "structure_box_net_missing"
+        assert result.resolved is None
+
+
+def test_stroke_proposal_reports_verified_snap_lock_with_short_opposite_cap():
+    result = resolve_structure_payload(snap_lock_stroke_payload(top_cap_depth=38))
+    assert result.code == "structure_snap_lock_opposite_closure_unverified"
+    assert result.status == "unsupported"
+    assert result.resolved is None
+    assert not (result.topology or {}).get("net_proposals")
+
+
+def test_stroke_proposal_reports_fold_order_for_two_snap_lock_ends():
+    result = resolve_structure_payload(snap_lock_stroke_payload(both_ends=True))
+    assert result.code == "structure_snap_lock_fold_order_required"
+    assert result.status == "unsupported"
+    assert result.resolved is None
+
+
 def test_resolver_builds_explicit_dimensions_and_six_faces():
     result = resolve_structure_payload(semantic_box())
     assert result.status == "ready"

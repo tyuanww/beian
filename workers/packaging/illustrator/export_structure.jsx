@@ -1862,7 +1862,15 @@ try {
         }
         documentRef = app.activeDocument;
     } else {
-        documentRef = app.open(new File(config.source_rescan === true && config.open_source_ai || config.source_ai));
+        var sourceFile = new File(config.source_rescan === true && config.open_source_ai || config.source_ai);
+        try {
+            documentRef = app.open(sourceFile);
+        } catch (openError) {
+            if (!config.request_kind || config.request_kind === "structure") {
+                result.failure_code = "illustrator_open_failed";
+            }
+            throw openError;
+        }
     }
     hostState = applyUnattendedHost(documentRef);
     appendUtf8(

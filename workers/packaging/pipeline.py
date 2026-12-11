@@ -1071,6 +1071,18 @@ def illustrator_export_failure(
         stdout,
         f"worker exit {returncode}",
     )
+    if (
+        operation == "structure"
+        and returncode in (0, 4)
+        and result.get("success") is False
+        and result.get("failure_code") == "illustrator_open_failed"
+    ):
+        return PipelineError(
+            "Illustrator 未能打开原稿，请重新打样。若仍失败，请联系管理员",
+            code="illustrator_open_failed",
+            cause=cause,
+            fix="用 Illustrator 打开原稿验证，并查看杭州桌面 Illustrator 日志",
+        )
     lowered = cause.lower()
     details = agent_error.get("details") if isinstance(agent_error.get("details"), dict) else {}
     diagnostic_text = " ".join(

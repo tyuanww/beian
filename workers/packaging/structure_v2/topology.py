@@ -14,7 +14,7 @@ import math
 from typing import Any, Mapping
 
 try:
-    from shapely import STRtree, line_merge, polygonize_full, snap, unary_union
+    from shapely import STRtree, line_merge, polygonize, polygonize_full, snap, unary_union
     from shapely.geometry import GeometryCollection, LineString, MultiLineString, MultiPoint, Point, Polygon
 except ImportError as error:  # pragma: no cover - exercised by deployment probe
     raise RuntimeError("packaging_dependency_missing: 缺少 Shapely/GEOS") from error
@@ -22,6 +22,7 @@ except ImportError as error:  # pragma: no cover - exercised by deployment probe
 from .model import canonicalize_structure
 from .box_net import BoxNetProposalLimitError, derive_box_net_proposals
 from .dimensions import STROKE_PROPOSAL_GEOMETRY, normalized_mm
+from .snap_lock import SnapLockClosure, detect_snap_lock_closure
 
 
 LINEWORK_ASSIGNMENTS = ("cut", "crease", "perforation")
@@ -30,6 +31,7 @@ PROPOSAL_COMPONENT_REVIEW_THRESHOLD = 100
 MAX_PROPOSAL_CANDIDATE_COMPONENTS = 64
 MAX_PROPOSAL_SPATIAL_LINKS = 100_000
 MAX_PROPOSAL_WORK = 50_000
+SNAP_LOCK_OUTLINE_SNAP_MM = 0.05
 
 
 class TopologyError(RuntimeError):
@@ -757,6 +759,51 @@ def _node_proposal_components(
     return components, ignored
 
 
+def _detect_snap_lock_component(
+    source_components: list[list[LineString]],
+    source_hash: str,
+    tolerance: float,
+    work_state: list[int],
+) -> SnapLockClosure | None:
+    result = None
+    for lines in source_components:
+        if work_state[0] >= MAX_PROPOSAL_WORK:
+            break
+        if len(lines) < 12:
+            continue
+        initial_angle = _dominant_orthogonal_angle(lines)
+        minimum_long_edge = max(line.length for line in lines) / 2
+        long_edges = [line for line in lines if line.length >= minimum_long_edge]
+        basis = _dominant_orthogonal_angle(
+            long_edges, reference_angle=initial_angle,
+        )
+        noded = _extract_lines(unary_union(_snap_same_assignment(lines, SNAP_LOCK_OUTLINE_SNAP_MM)))
+        rotated = [
+            LineString([_rotate_coordinate(tuple(point), -basis) for point in line.coords])
+            for line in noded
+        ]
+        polygons = list(polygonize(rotated).geoms)
+        if len(polygons) < 5:
+            continue
+        try:
+            candidates, _ = _rectangular_candidates_for_component(
+                noded, source_hash=source_hash, tolerance=tolerance, work_state=work_state, basis_angle=basis,
+            )
+            if len(candidates) < 4:
+                continue
+            diagnostic = detect_snap_lock_closure(candidates, polygons, tolerance)
+            if diagnostic is SnapLockClosure.FOLD_ORDER_REQUIRED:
+                return diagnostic
+            if diagnostic is not None:
+                result = diagnostic
+        except TopologyError as error:
+            if error.code != "structure_limit_exceeded":
+                raise
+        except BoxNetProposalLimitError:
+            continue
+    return result
+
+
 def derive_rectangular_face_proposal(
     payload: Mapping[str, Any],
 ) -> dict[str, Any]:
@@ -800,6 +847,17 @@ def derive_rectangular_face_proposal(
         if net_proposals or not candidate_components:
             break
     if not net_proposals:
+        snap_lock = _detect_snap_lock_component(source_components, structure["source"]["sha256"], tolerance, work_state)
+        if snap_lock is SnapLockClosure.FOLD_ORDER_REQUIRED:
+            raise TopologyError(
+                snap_lock.value,
+                "识别到四片插扣封口。请先确认插扣片的叠放顺序。",
+            )
+        if snap_lock is SnapLockClosure.OPPOSITE_CLOSURE_UNVERIFIED:
+            raise TopologyError(
+                snap_lock.value,
+                "识别到四片插扣底。请核对另一端封口，并确认底片的叠放顺序。",
+            )
         raise TopologyError(
             "structure_box_net_missing",
             "候选线没有形成尺寸自洽、可确认的闭合盒型",
