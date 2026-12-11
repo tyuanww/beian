@@ -1106,6 +1106,10 @@ def profile_declared_sha256(profile: Mapping[str, Any]) -> str:
 
 
 def load_profile_registry(path: Path | str = DEFAULT_REGISTRY_PATH) -> dict[str, Any]:
+    return _load_profile_registry(path)
+
+
+def _load_profile_registry(path: Path | str, *, restore_crlf: bool = False) -> dict[str, Any]:
     target = Path(path).expanduser().resolve()
     try:
         size = target.stat().st_size
@@ -1132,6 +1136,8 @@ def load_profile_registry(path: Path | str = DEFAULT_REGISTRY_PATH) -> dict[str,
             path=str(target),
             cause=str(error),
         )
+    if restore_crlf:
+        raw = raw.replace(b"\n", b"\r\n")
     if len(raw) > MAX_REGISTRY_BYTES:
         _invalid(
             "渲染 profile registry 超过大小上限",
@@ -1642,7 +1648,10 @@ def _registry_for_persisted_identity(registry_hash: str, current: Mapping[str, A
     """
     if registry_hash == current["registry_sha256"]:
         return current
+    pre_shadow_pool_windows = "sha256:ce3737f44df3574482c5d63bc0ca785606594fad35d45a12b83063f5a27df5bd"
     histories = {
+        pre_shadow_pool_windows: "pre-shadow-pool.v1.json",
+        "sha256:5182a72f66a134cc84619113af431524e627252e91909fa91f4022d5c22a07c6": "pre-shadow-pool.v1.json",
         "sha256:3c5d2787afe1f25811a5c066c36fc2b09cc2f98c52e201a051fe111203ca26e6": "pre-framing.v1.json",
         "sha256:1f490d26590ddcb5a100fa3087d9d36649b7a98e4722cf521f6f342da718ad07": "pre-rf05.v1.json",
         "sha256:38ee501b794e9979a8ab06f2e0e1a476271ea9c7897c41eed3460d0f0acfc77b": "pre-f.v1.json",
@@ -1658,7 +1667,10 @@ def _registry_for_persisted_identity(registry_hash: str, current: Mapping[str, A
                 if loaded["registry_sha256"] == registry_hash:
                     return loaded
         _invalid("spec.registry_sha256 未在受信任历史中登记", field="spec.registry_sha256")
-    historical = load_profile_registry(DEFAULT_REGISTRY_PATH.parent / "history" / histories[registry_hash])
+    historical = _load_profile_registry(
+        DEFAULT_REGISTRY_PATH.parent / "history" / histories[registry_hash],
+        restore_crlf=registry_hash == pre_shadow_pool_windows,
+    )
     if historical["registry_sha256"] != registry_hash:
         _invalid("历史 registry 字节身份不一致", field="spec.registry_sha256")
     for profile_id, profile in historical["profiles"].items():

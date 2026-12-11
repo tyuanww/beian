@@ -102,7 +102,7 @@ Windows 入口是 `scripts/windows/blender-contract-smoke.ps1`。`0.21.46.0` han
 
 `examples/jobs_26H17.json` 与 `examples/jobs_illustrator_smoke.json` 未写 `structure_engine=v2`，只走非 V2/命令行诊断路径，不是网页产品通道。生产与 smoke 模板不再带散落 `render`；该诊断路径通过 `render_contract.v1_diagnostic_render()` 取得历史 6 键参数（生产 `3000×3600`、smoke `1200×1440`、白底 `[1,1,1,1]`），不会裸 `KeyError`，也不会把 V2 再变成双事实源。网页新建打样单仍必须写 `structure_engine=v2`。
 
-V2 任务在产品项中写 `"structure_engine": "v2"`。显式 sidecar 可写 `structure_sidecar`。已从结构对象清理出的印刷稿可写 `artwork_pdf`。网页 `.ai` 通道由 Illustrator 同时导出这两个文件。结构模板只声明 `render_profile_id` 和可选对象 `output_request`。默认生产模板用 `packshot-framing-v1`，Illustrator smoke 用 `smoke-v1`。`packshot-framing-v1` 采用 `projected-fit-v1`，按盒身在相机中的投影边界取景。旧作业重渲时按持久化 spec 和 registry 字节哈希读取对应 profile。缺少 profile 或 render spec、未知 profile 或 family、非对象的 output request 都在 `render_face_assets` 和 Blender 之前拒绝。切面采样参数取自 spec。
+V2 任务在产品项中写 `"structure_engine": "v2"`。显式 sidecar 可写 `structure_sidecar`。已从结构对象清理出的印刷稿可写 `artwork_pdf`。网页 `.ai` 通道由 Illustrator 同时导出这两个文件。结构模板只声明 `render_profile_id` 和可选对象 `output_request`。默认生产模板用 `packshot-framing-v2`，Illustrator smoke 用 `smoke-v1`。新 profile 延用 `projected-fit-v1` 按盒身投影边界取景，并给 EEVEE 配置 1024 MB 阴影缓冲。普通失败重试重新读取模板。按历史方案重渲时按持久化 spec 和 registry 字节哈希读取对应 profile。缺少 profile 或 render spec、未知 profile 或 family、非对象的 output request 都在 `render_face_assets` 和 Blender 之前拒绝。切面采样参数取自 spec。
 
 本地合成评审可在独立模板中显式指定 `packshot-carton-geometry-v1`，仅用于 `rectangular_carton_v1`。该 profile 在同一流水线生成向内偏置的纸板壳、有限厚度与倒角，保留六面完整 UV 和确认外尺寸。材质、灯光沿用原 profile。参数、复验命令及历史 Blender 证据见 [RF-05 交付记录](../../docs/designs/packaging-quality-rf05-closeout.md)。
 

@@ -1,2 +1,6 @@
 # Keep the generated lighting image out of textual diffs.
 /apps/web/ui/src/assets/carton-studio-v1.hdr binary
+
+# Production render specs persist the registry's byte hash.
+/workers/packaging/profiles/render-profiles.v1.json text eol=lf
+/workers/packaging/profiles/history/*.json text eol=lf

@@ -38,6 +38,7 @@ PUBLISHED_PROFILE_SHA256 = {
     "packshot-f-v1": "sha256:04074941381245d98b1787c4f993fe6951e9dba8657c851461eb4818ebf0a538",
     "packshot-carton-geometry-v1": "sha256:74a17949ac80cd1f3fa34640dcaf246a8a656dc78989e0b08589cb2306860aca",
     "packshot-framing-v1": "sha256:33416ddeeba0322a6fa74ca1abfff5fe93d86a974648277ce43cfa53c47316d3",
+    "packshot-framing-v2": "sha256:ff42af50682d7d6ede91ad13ee224e7fcd9617c994fc62de85ba770a30f60e00",
 }
 KRAFT_RGBA = [0.55, 0.38, 0.18, 1.0]
 MICRO_NORMAL = {
