@@ -32,6 +32,7 @@ from .pouch import (
     derive_pouch_proposal,
     mapped_face_size,
 )
+from .snap_lock import SnapLockClosure
 from .topology import (
     TopologyError,
     analyze_declared_faces,
@@ -66,6 +67,8 @@ PROPOSAL_EXPECTED_VALIDATION_ERRORS = {
     "structure_proposal_requires_confirmation",
 }
 UNSUPPORTED_STRUCTURE_ERRORS = {
+    SnapLockClosure.FOLD_ORDER_REQUIRED.value,
+    SnapLockClosure.OPPOSITE_CLOSURE_UNVERIFIED.value,
     "structure_curve_complexity_exceeded",
     "structure_limit_exceeded",
     "structure_schema_unsupported",

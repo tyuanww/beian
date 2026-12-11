@@ -2136,6 +2136,53 @@ process.stdout.write(JSON.stringify({
     assert payload["reverseFoil"] == {"name": "烫雅银", "paths": 1, "truncated": False}
 
 
+def test_native_structure_open_failure_survives_result_round_trip():
+    source = EXPORTER.read_text(encoding="utf-8")
+    script = "\n".join(line for line in source.splitlines() if not line.startswith("#include "))
+    program = "const script = " + json.dumps(script) + r""";
+const vm = require("node:vm");
+
+function run(requestKind, failInOpen) {
+    const config = {
+        request_kind: requestKind, attempt_id: "abc", source_ai: "source.ai",
+        source_sha256: "a".repeat(64), debug_log: "debug.log", result_json: "result.json",
+    };
+    const files = {};
+    const stages = [];
+    const fail = () => { throw Error("Internal Illustrator error"); };
+    vm.runInNewContext(script, {
+        app: {open: failInOpen ? fail : () => ({close() {}})},
+        PIPELINE_CONFIG_PATH: "config.json", UserInteractionLevel: {}, SaveOptions: {},
+        File: function () {
+            this.open = () => true;
+            this.read = () => JSON.stringify(config);
+            this.writeln = () => {};
+            this.close = () => {};
+        },
+        applyUnattendedHost: fail, restoreUnattendedHost() {}, prepareUnattendedClose() {},
+        writeJobProgress(_, stage) { stages.push(stage); },
+        writeUtf8(path, content) { files[path] = JSON.parse(content); },
+    });
+    return {result: files[config.result_json], stages};
+}
+
+process.stdout.write(JSON.stringify([
+    run(undefined, true), run("structure", true),
+    run("native_text", true), run("unfolded_print", true), run(undefined, false),
+]));
+"""
+    completed = subprocess.run(["node"], input=program, check=True, capture_output=True, text=True)
+    outputs = json.loads(completed.stdout)
+    for output in outputs:
+        assert output["result"]["success"] is False
+        assert output["result"]["attempt_id"] == "abc"
+        assert output["result"]["error"] == "Internal Illustrator error"
+        assert output["stages"] == ["opening", "closing"]
+    assert [output["result"].get("failure_code") for output in outputs] == [
+        "illustrator_open_failed", "illustrator_open_failed", None, None, None,
+    ]
+
+
 def test_structure_export_excludes_dielines_by_layer_or_object_from_artwork():
     source = EXPORTER.read_text(encoding="utf-8")
     script = "\n".join(line for line in source.splitlines() if not line.startswith("#include "))
@@ -4348,6 +4395,27 @@ def test_illustrator_agent_busy_is_not_mapped_to_timeout():
     )
     assert error.as_dict()["code"] != "illustrator_timeout"
     assert "处理超时" not in error.as_dict()["error"]
+
+
+def test_structure_export_classifies_only_marked_document_open_failures():
+    pipeline = load_pipeline()
+    diagnostic = "an Illustrator error occurred: 271"
+    result = {"success": False, "error": diagnostic}
+    unmarked = pipeline.illustrator_export_failure(operation="structure", returncode=4, result=result)
+    assert unmarked.as_dict()["code"] == "illustrator_structure_invalid"
+
+    marked = {**result, "failure_code": "illustrator_open_failed"}
+    error = pipeline.illustrator_export_failure(operation="structure", returncode=4, result=marked)
+    payload = error.as_dict()
+    assert payload["code"] == "illustrator_open_failed"
+    assert "打开原稿" in payload["error"]
+    assert "重新打样" in payload["error"]
+    assert "打开原稿" in payload["fix"]
+    assert "结构标记" not in payload["fix"]
+    assert payload["cause"] == diagnostic
+
+    timeout = pipeline.illustrator_export_failure(operation="structure", returncode=3, result=marked)
+    assert timeout.as_dict()["code"] == "illustrator_timeout"
 
 
 def test_legacy_normalize_uses_the_same_agent_failure_contract_without_structure_wording():
