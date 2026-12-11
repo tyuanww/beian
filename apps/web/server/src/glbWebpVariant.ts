@@ -9,7 +9,7 @@
  * - 写入顺序：旁路 tmp(fsync) → staging → 改名为哈希文件名 → meta tmp(fsync) → rename 覆盖 meta → 尽力删旧哈希文件；
  *   每次 unlink/rename 后对目录 fsync（Windows 不支持目录 fsync，best-effort）。meta 只用 readFileSync 一次性读完即关，
  *   meta 改名失败（如 Windows 上有人正打开它）时返回 failed、旧 meta 不动，服务照旧按旧 meta 校验或回退原件。
- * - 所有会让 Blender 写这单 job 目录的入口进入时同步调用 dropGlbWebpVariant（jobs.ts，静态测试 A 锁住）。
+ * - 所有可能改写这单 GLB 的入口进入时同步调用 dropGlbWebpVariant（jobs.ts，静态测试 A 锁住）。
  *   即使漏删，原件被重写后 source hash 对不上，也只会回退原件，不会把旧旁路发出去。
  * - 对外返回由 rolloutFlags.GLB_WEBP_VARIANT 控制，默认关，不读环境变量；唯一的环境读取是 *ForTest 的 VITEST 护栏。
  */

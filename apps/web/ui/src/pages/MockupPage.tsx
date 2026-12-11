@@ -20,7 +20,8 @@ import { mockupFailReason } from "./mockupError";
 import { AdminRotateFront, StructureConfirmPanel } from "./StructureConfirmPanel";
 import { RenderVersions } from "./RenderVersions";
 import { creatorLabel, NAV_LABEL, UPLOAD_WAITING_COPY } from "../copy/labels";
-import { structureIssueCopy } from "./mockupStructure";
+import { structureIssueCopy, whitePreviewFrontMap } from "./mockupStructure";
+import { FrontConfirmPanel } from "./FrontConfirmPanel";
 import { liveJobLine, mockupBoardProgress } from "./waitCard";
 import { MOCKUP_DISPLAY_STATES, mockupDisplayStatus } from "../../../server/src/jobDisplayStatus.js";
 import { stemFromFilename } from "./stemName";
@@ -835,6 +836,7 @@ export function MockupJobPage({
   const lastGlbFs = useRef(false);
   const seededJobId = useRef(jobId);
   const waiting = Boolean(job && mockStatus(job).group === "running");
+  const whitePreviewPending = job?.white_preview?.status === "queued" || job?.white_preview?.status === "running";
   const repairPending = job?.print_faces_repair?.status === "queued" || job?.print_faces_repair?.status === "running";
   const unfoldedPending = job?.unfolded_print?.status === "queued" || job?.unfolded_print?.status === "running";
   const generation=job?.current_render_generation_id || job?.studio_relit_at || job?.job_finished_at || job?.created_at || "";
@@ -975,7 +977,7 @@ export function MockupJobPage({
   }, [jobId]);
 
   useEffect(() => {
-    if (!job?.id || (!waiting && !repairPending && !unfoldedPending)) return;
+    if (!job?.id || (!waiting && !repairPending && !unfoldedPending && !whitePreviewPending)) return;
     let cancelled = false;
     const id = window.setInterval(() => {
       void api
@@ -1011,7 +1013,7 @@ export function MockupJobPage({
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [job?.id, waiting, repairPending, unfoldedPending, message]);
+  }, [job?.id, waiting, repairPending, unfoldedPending, whitePreviewPending, message]);
 
   if (error && !job) {
     return (
@@ -1085,7 +1087,9 @@ export function MockupJobPage({
         <header className="page-head">
           <div>
             <h1 className="page-title">{mockTitle(job)}</h1>
-            <Tag color={display.color}>{display.text}</Tag>
+            {job.white_preview?.status === "ready"
+              ? <Tag color="success">白底图已就绪</Tag>
+              : <Tag color={display.color}>{display.text}</Tag>}
             {display.group === "waiting"
               ? <p className="page-lead">点选印有品名的一面。</p>
               : canAdmin && input?.proposal_layers.length && !recoveringStructure
@@ -1096,13 +1100,13 @@ export function MockupJobPage({
             返回 3D 打样
           </Button>
         </header>
-        <StructureConfirmPanel
+        {job.white_preview ? <WhitePreviewPanel key={job.id} job={job} onUpdated={setJob} /> : <StructureConfirmPanel
           key={job.id}
           job={job}
           canConfirmStructure={canConfirmStructure}
           canAdmin={canAdmin}
           onConfirmed={setJob}
-        />
+        />}
       </section>
     );
   }
@@ -1754,6 +1758,72 @@ function GroundedShot({
         : null}
     </figure>
   );
+}
+
+function WhitePreviewPanel({ job, onUpdated }: { job: MockupJob; onUpdated: (job: MockupJob) => void }) {
+  const [checking, setChecking] = useState(false);
+  const [error, setError] = useState<string>();
+  const preview = job.white_preview;
+  if (!preview) return null;
+  const issue = structureIssueCopy(job);
+  const canRequest = job.can_request_white_preview === true;
+
+  async function check() {
+    setChecking(true);
+    setError(undefined);
+    try {
+      onUpdated(await api.requestWhitePreview(job.id, { kind: "check" }));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "白底图检查失败，请重试。");
+    } finally {
+      setChecking(false);
+    }
+  }
+
+  if (preview.status === "ready") {
+    return <div className="structure-confirm">
+      <Alert type="info" title={issue} showIcon />
+      <div className="mockup-white-preview-pair" aria-label="白底正背图">
+        {([
+          { url: preview.urls.front, label: "正面白底图" },
+          { url: preview.urls.back, label: "反面白底图" },
+        ]).map(({ url, label }) => (
+          <figure key={url}>
+            <img src={url} alt={label} width={3000} height={3600} />
+            <figcaption><Button href={`${url}?download=1`}>下载{label}</Button></figcaption>
+          </figure>
+        ))}
+      </div>
+    </div>;
+  }
+  if (preview.status === "check_required" || preview.status === "blocked") {
+    return <div className="structure-confirm">
+      <Alert type="info" title={issue} showIcon />
+      {preview.status === "blocked"
+        ? <Alert type="warning" title={preview.message} showIcon />
+        : canRequest ? <Button onClick={() => void check()} loading={checking}>按原稿检查白底图</Button> : null}
+      {error ? <Alert type="error" title={error} showIcon /> : null}
+    </div>;
+  }
+  if (preview.status === "queued" || preview.status === "running") {
+    return <div className="structure-confirm">
+      <Alert type="info" title={issue} showIcon />
+      <p role="status">{preview.status === "queued" ? "白底图已排队" : "正在生成白底正背图"}。可以离开页面，稍后回来看进度。</p>
+    </div>;
+  }
+  return <div className="structure-confirm">
+    <Alert type="info" title={issue} showIcon />
+    {preview.status === "failed" ? <Alert type="error" title={preview.message} showIcon /> : null}
+    <FrontConfirmPanel
+      key={preview.candidate_id}
+      job={job}
+      kind="white-preview"
+      maps={[whitePreviewFrontMap(preview)]}
+      artwork={preview}
+      canConfirm={canRequest}
+      onConfirmed={onUpdated}
+    />
+  </div>;
 }
 
 function GroundedLightboxStill({

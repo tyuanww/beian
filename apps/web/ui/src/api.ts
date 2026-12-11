@@ -814,6 +814,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify(input),
     }),
+  requestWhitePreview: (id: string, input: WhitePreviewInput) =>
+    request<MockupJob>(`/api/mockups/${id}/white-preview`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
   confirmMockupStructure: (
     id: string,
     confirmation: MockupStructureConfirmation,
@@ -896,6 +901,25 @@ type IllustratorPreviewPath = {
   points: Array<[number, number, number, number, number, number]>;
 };
 
+export type WhitePreviewRenderInput = { kind: "render"; candidate_id: string; front_face_id: string };
+type WhitePreviewInput = { kind: "check" } | WhitePreviewRenderInput;
+export type WhitePreviewCandidate = {
+  candidate_id: string;
+  front_face_id?: string;
+  image_url?: string;
+  page_size_mm: [number, number];
+  top_points_mm: Array<[number, number]>;
+  faces: Array<{ id: string; points_mm: Array<[number, number]> }>;
+};
+type WhitePreviewState =
+  | { status: "check_required" }
+  | { status: "blocked"; message: string }
+  | (WhitePreviewCandidate & (
+      { status: "available" | "queued" | "running" }
+      | { status: "failed"; message: string }
+      | { status: "ready"; urls: { front: string; back: string } }
+    ));
+
 export type MockupJob = {
   unfolded_print?: UnfoldedPrint;
   unfolded_artwork_preview_url?: string;
@@ -942,6 +966,8 @@ export type MockupJob = {
   structure_status?: "analyzing" | "review_required" | "unsupported" | "ready";
   structure_code?: string;
   structure_message?: string;
+  white_preview?: WhitePreviewState;
+  can_request_white_preview?: boolean;
   structure_input?: {
     schema: "packaging-structure-input-candidates/2";
     proposal_layers: Array<{

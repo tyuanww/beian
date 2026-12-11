@@ -255,7 +255,7 @@ def make_core_material(plan, *, normal_image=None):
     return material
 
 
-def add_box(job):
+def add_box(job, *, visible_only=False):
     dims = job["dimensions_mm"]
     width = float(dims["width"])
     depth = float(dims["depth"])
@@ -305,8 +305,9 @@ def add_box(job):
         add_panel("Back", [(x1, y1+gap, z0), (x0, y1+gap, z0), (x0, y1+gap, z1), (x1, y1+gap, z1)], mats["back"]),
         add_panel("Left", [(x0-gap, y1, z0), (x0-gap, y0, z0), (x0-gap, y0, z1), (x0-gap, y1, z1)], mats["left"]),
         add_panel("Top", [(x0, y0, z1+gap), (x1, y0, z1+gap), (x1, y1, z1+gap), (x0, y1, z1+gap)], mats["top"]),
-        add_panel("Bottom", [(x0, y1, z0-gap), (x1, y1, z0-gap), (x1, y0, z0-gap), (x0, y0, z0-gap)], mats["bottom"]),
     ]
+    if not visible_only:
+        panels.append(add_panel("Bottom", [(x0, y1, z0-gap), (x1, y1, z0-gap), (x1, y0, z0-gap), (x0, y0, z0-gap)], mats["bottom"]))
     model_objects = [core, *panels]
     for obj in model_objects:
         obj.parent = root
@@ -330,9 +331,9 @@ def _physical_mesh(name, data, material):
     return obj
 
 
-def build_rectangular_carton(job, geometry):
+def build_rectangular_carton(job, geometry, *, visible_only=False):
     if geometry["closure_detail"] != SHELL_MODEL:
-        return add_box(job)
+        return add_box(job, visible_only=visible_only)
     model = carton_meshes(job["dimensions_mm"], geometry)
     layers = material_runtime_from_job(job)
     plan = blender_material_plan(layers)
@@ -343,6 +344,8 @@ def build_rectangular_carton(job, geometry):
     objects = [core]
     assets = renderer_face_assets(job)
     for face, mesh in model["surfaces"].items():
+        if visible_only and face == "bottom":
+            continue
         material = make_material(
             f"MAT_{face}", assets[face], plan,
             normal_image=normal_image,
@@ -535,14 +538,17 @@ def render_view_pair(scene, camera, job, yaw_rad, product_key, ground_key, set_k
     root.rotation_euler.z = yaw_rad
     bpy.context.view_layer.update()
     apply_camera_fit(camera, job, yaw_rad)
-    fit_ground_plane(ground, camera.data.ortho_scale)
-    fit_white_set(set_objects, camera.data.ortho_scale, float(job["dimensions_mm"]["depth"]))
+    if ground is not None:
+        fit_ground_plane(ground, camera.data.ortho_scale)
+        fit_white_set(set_objects, camera.data.ortho_scale, float(job["dimensions_mm"]["depth"]))
+        ground.hide_render = True
+        set_set_visible(set_objects, False)
     set_product_holdout(model_objects, False)
-    ground.hide_render = True
-    set_set_visible(set_objects, False)
     scene.render.film_transparent = True
     scene.render.image_settings.color_mode = "RGBA"
     render_still(scene, job["outputs"][product_key])
+    if ground is None:
+        return
     try:
         set_product_holdout(model_objects, True)
         ground.hide_render = False
@@ -1025,10 +1031,40 @@ def verify_glb(job):
     }
 
 
+def render_white_preview(job):
+    from render_contract import validate_render_spec
+
+    if (
+        set(job["assets"]) != {"front", "right", "back", "left", "top"}
+        or set(job["outputs"]) != {"front_right", "back_left"}
+        or not job.get("execution_nonce")
+    ):
+        raise ValueError("white preview requires exactly five visible faces and two shots")
+    spec = validate_render_spec(job["render_spec"])
+    geometry = spec["geometry"]
+    if (
+        geometry["family"] != "rectangular_carton_v1"
+        or geometry["structure_hash"] != "sha256:" + job["white_preview"]["candidate_id"]
+        or geometry["outer_dimensions_mm"] != job["dimensions_mm"]
+        or list(spec["shots"]["master_resolution_px"]) != [3000, 3600]
+        or not spec["shots"]["exact_white_background"]
+    ):
+        raise ValueError("white preview geometry or camera profile does not match")
+    clean_scene()
+    root, model_objects = build_rectangular_carton(job, geometry, visible_only=True)
+    add_studio(job)
+    render_views(job, root, model_objects, None, ())
+    receipt = {"white_preview": job["white_preview"], "execution_nonce": job["execution_nonce"]}
+    (Path(job["project_dir"]) / "white_preview_result.json").write_text(json.dumps(receipt), encoding="utf-8")
+
+
 def main():
     started = time.perf_counter()
     job_path = job_path_from_argv()
     job = json.loads(job_path.read_text(encoding="utf-8"))
+    if job.get("white_preview", {}).get("schema") == "packaging-white-preview/1":
+        render_white_preview(job)
+        return
     geometry = renderer_geometry_config(job)
     for path in job["outputs"].values():
         Path(path).parent.mkdir(parents=True, exist_ok=True)

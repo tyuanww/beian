@@ -2,7 +2,7 @@
  * 旧打样 GLB WebP 旁路的两道静态护栏（方案 v2.1 §4.2）。
  *
  * A：jobs.ts 里每个 `live.blender = <非 null>` 都必须落在登记过的函数里，
- *    且这些函数（以及上游入口）都同步调用 dropGlbWebpVariant。新增占槽点或改函数名就红。
+ *    会影响 GLB 的占槽函数和上游入口须同步调用 dropGlbWebpVariant。白底图只写独立目录。
  * B：登记 server/src 与 workers/packaging 里全部写文件调用点（rename/writeFile/copyFile/
  *    os.replace/shutil/export_scene 等），并标出哪些会写 GLB。出现未登记的新调用点就红，
  *    作者必须说明它是否会写 GLB、是否需要先删旁路。
@@ -40,8 +40,8 @@ function topLevelFunctionBody(source: string, name: string): string {
   return lines.slice(start, end + 1).join("\n");
 }
 
-/** 会占用 Blender 槽位（live.blender = 非 null）的函数白名单。 */
-const BLENDER_CLAIM_FUNCTIONS = [
+/** 可能改写 GLB 的 Blender 占槽入口。 */
+const GLB_MUTATION_CLAIM_FUNCTIONS = [
   "claimPrintFaceRepair",
   "claimUnfoldedPublish",
   "claimGenerationMutation",
@@ -52,9 +52,15 @@ const BLENDER_CLAIM_FUNCTIONS = [
   "claimMockup",
 ] as const;
 
-/** 进入时必须同步删旁路的 10 个入口（§4.1）对应的全部函数。 */
+const BLENDER_CLAIM_FUNCTIONS = [
+  ...GLB_MUTATION_CLAIM_FUNCTIONS,
+  "claimWhitePreview",
+  "recoverWhitePreview",
+] as const;
+
+/** 进入时必须同步删旁路的函数（§4.1）。 */
 const DROP_REQUIRED_FUNCTIONS = [
-  ...BLENDER_CLAIM_FUNCTIONS,
+  ...GLB_MUTATION_CLAIM_FUNCTIONS,
   "retryMockup",
   "repairMockupPrintFaces",
   "recoverPrintFaceRepairsOnBoot",
@@ -62,14 +68,14 @@ const DROP_REQUIRED_FUNCTIONS = [
   "relightMockupStudio",
 ] as const;
 
-describe("static guard A: live.blender claim sites drop the webp variant", () => {
+describe("static guard A: registered Blender claims that may write GLBs drop the WebP variant", () => {
   it("every non-null live.blender assignment is inside a whitelisted function", () => {
     const re = /live\.blender\s*=(?!=)(?!\s*null\b)/g;
     const found: string[] = [];
     for (let m = re.exec(JOBS); m; m = re.exec(JOBS)) found.push(enclosingTopLevelFunction(JOBS, m.index));
-    assert.equal(found.length, 11, `live.blender 非 null 赋值数量变了：${found.join(", ")}`);
+    assert.equal(found.length, 13, `live.blender 非 null 赋值数量变了：${found.join(", ")}`);
     const unknown = found.filter((name) => !(BLENDER_CLAIM_FUNCTIONS as readonly string[]).includes(name));
-    assert.deepEqual(unknown, [], "新的 Blender 占槽点必须登记到白名单并先调用 dropGlbWebpVariant");
+    assert.deepEqual(unknown, [], "新的 Blender 占槽点必须登记，可能改写 GLB 时须先调用 dropGlbWebpVariant");
     assert.deepEqual([...new Set(found)].sort(), [...BLENDER_CLAIM_FUNCTIONS].sort());
   });
 
@@ -118,6 +124,8 @@ const WRITE_SITES: WriteSite[] = [
   { file: "apps/web/server/src/index.ts", code: "copyFileSync(ai.path, src);", glb: false },
   { file: "apps/web/server/src/index.ts", code: "writeFileSync(pdfPath, pdfBuf);", glb: false },
   { file: "apps/web/server/src/jobs.ts", code: "for (const face of files) renameSync(join(assets, `panel_${face}.png`), join(destination, `panel_${face}.png`));", glb: false },
+  { file: "apps/web/server/src/jobs.ts", code: "writeFileSync(manifest, JSON.stringify({", glb: false }, // 白底任务参数
+  { file: "apps/web/server/src/jobs.ts", code: 'writeFileSync(staged, JSON.stringify({ status: "cancelled" }), { flag: "wx", mode: 0o600 });', glb: false }, // 白底恢复标记
   { file: "apps/web/server/src/jobs.ts", code: "copyFileSync(source.artwork, join(root, \"artwork.pdf\"));", glb: false },
   { file: "apps/web/server/src/jobs.ts", code: "copyFileSync(source.resolved, join(root, \"resolved.json\"));", glb: false },
   { file: "apps/web/server/src/jobs.ts", code: "renameSync(fromPath, dest);", glb: false },

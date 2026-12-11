@@ -115,10 +115,13 @@ def detect_snap_lock_closure(
     candidates: Sequence[Mapping[str, Any]],
     source_polygons: list[Polygon],
     tolerance: float,
+    *,
+    appearances: list[dict[str, Any] | None] | None = None,
 ) -> SnapLockClosure | None:
     dimensions = STROKE_PROPOSAL_GEOMETRY.dimensions
     search_state = [0]
     result = None
+    verified_snap_lock = False
     for axis in ("x", "y"):
         body_paths = _body_paths(candidates, axis, tolerance, dimensions, search_state)
         if not body_paths:
@@ -147,10 +150,23 @@ def detect_snap_lock_closure(
                     snap_lock_sides.add(side)
             if not snap_lock_sides:
                 continue
-            if len(snap_lock_sides) == 2:
-                return SnapLockClosure.FOLD_ORDER_REQUIRED
             closures = _closure_options(candidates, body, axis, tolerance, dimensions, solved)
-            if any(closures[-side] for side in snap_lock_sides):
-                return SnapLockClosure.FOLD_ORDER_REQUIRED
-            result = SnapLockClosure.OPPOSITE_CLOSURE_UNVERIFIED
-    return result
+            opposite = closures[-next(iter(snap_lock_sides))] if len(snap_lock_sides) == 1 else []
+            if len(snap_lock_sides) == 2 or opposite:
+                if appearances is None:
+                    return SnapLockClosure.FOLD_ORDER_REQUIRED
+                verified_snap_lock = True
+            else:
+                result = SnapLockClosure.OPPOSITE_CLOSURE_UNVERIFIED
+            if appearances is not None:
+                if len(opposite) == 1 and opposite[0]["closure_kind"] in {"full", "clearance"}:
+                    cap = opposite[0]
+                    appearances.append({
+                        "body": body,
+                        "cap": cap["primary_face"],
+                        "cap_body_id": cap["members"][0]["attached_body_face_id"],
+                        "dimensions_mm": solved,
+                    })
+                else:
+                    appearances.append(None)
+    return SnapLockClosure.FOLD_ORDER_REQUIRED if verified_snap_lock else result

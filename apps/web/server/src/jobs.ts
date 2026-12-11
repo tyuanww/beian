@@ -4,7 +4,7 @@ import { rewriteLegacyHits } from "./legacyCopy.js";
 import { withHitText } from "./hitText.js";
 import { runNativeText, verbatimMemoryFailure } from "./workers.js";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { DATA_DIR, PACKAGING, PYTHON } from "./config.js";
 import { compareBookkeeping } from "./billing.js";
@@ -19,6 +19,8 @@ import {
   awaitingFlatPouchFront,
   beginStructureConfirmation,
   bindFlatPouchPreflight,
+  canCheckLegacyWhitePreview,
+  findBlender,
   collectOutputs,
   fileOf,
   finishStructureConfirmation,
@@ -51,6 +53,10 @@ import {
   structureConfirmationActive,
   uniqueConfirmableAnchor,
   flatPouchFaceImagesReady,
+  whitePreviewActive,
+  whitePreviewDirectory,
+  whitePreviewInputs,
+  whitePreviewPairReady,
   type FlatPouchFace,
   type FlatPouchFaceCount,
   type MockupJob,
@@ -94,6 +100,7 @@ import {
   reworkTask,
   runPackaging,
   runPackagingBlenderOnly,
+  runPackagingWhitePreview,
   runPrintFaceRepair,
   runUnfoldedNative,
   runUnfoldedPublish,
@@ -252,6 +259,7 @@ export type JobsTestHooks = {
   /** GLB 贴图 WebP 后处理；测试可注入，生产走 compressGlbTexturesToWebp。 */
   compressGlb?: typeof compressGlbTexturesToWebp;
   runStructure?: typeof preflightPackaging;
+  runWhitePreview?: typeof runPackagingWhitePreview;
   confirmStructure?: typeof confirmPackagingStructure;
   runPrintFaceRepair?: typeof runPrintFaceRepair;
   runUnfoldedPublish?: typeof runUnfoldedPublish;
@@ -369,11 +377,13 @@ export function queueSnapshot(): {
     ...rest.filter((j) => j.job_status === "queued"),
     ...mocks.filter((j) => j.status === "done" && j.render_mutation?.status === "queued"),
     ...mocks.filter((j) => j.print_faces_request?.status === "queued"),
+    ...mocks.filter((j) => j.white_preview_request?.status === "queued"),
     ...mocks.filter((j) => j.unfolded_print_request?.status === "queued" && j.unfolded_print_request.mode === "publish_existing"),
   ];
   const blenderRunning = [
     ...rest.filter((j) => j.job_status === "running" && j.job_stage !== "illustrator"),
     ...mocks.filter((j) => j.print_faces_request?.status === "running"),
+    ...mocks.filter((j) => j.white_preview_request?.status === "running"),
     ...mocks.filter((j) => j.unfolded_print_request?.status === "running" && j.unfolded_print_request.mode === "publish_existing"),
   ];
   const nativeQueued = mocks.filter((j) => j.unfolded_print_request?.status === "queued" && j.unfolded_print_request.mode === "native_export");
@@ -570,6 +580,188 @@ function printFaceSourceHash(job: MockupJob): string {
     } finally { closeSync(fd); }
   }
   return hash.digest("hex");
+}
+
+function hasLegacyWhitePreviewFiles(job: MockupJob): boolean {
+  const resolution = mockupContainedRegularPath(job.id, job.structure_resolution_path);
+  const manifest = mockupContainedRegularPath(job.id, job.manifest_path);
+  if (!resolution || !manifest) return false;
+  const project = join(dirname(manifest), mockupProjectCode(job.id));
+  return resolution === join(project, "structure_resolution.json")
+    && mockupContainedRegularPath(job.id, job.structure_sidecar_path) === join(project, "illustrator_semantic", "structure.json")
+    && mockupContainedRegularPath(job.id, job.structure_artwork_path) === join(project, "illustrator_semantic", "artwork.pdf")
+    && mockupContainedRegularPath(job.id, job.structure_artwork_preview_path) === join(project, "structure_preview", "artwork.png");
+}
+
+export function requestWhitePreview(
+  id: string, viewer: Viewer,
+  action: { kind: "check" } | { kind: "render"; candidateId: string; frontFaceId: string },
+): MockupJob {
+  const job = readMockupFromDisk(id);
+  if (!job) throw Object.assign(new Error("没有这单打样"), { status: 404 });
+  assertCanManageMockup(job, viewer);
+  if (structureConfirmationActive(id)) {
+    throw Object.assign(new Error("这单结构正在确认，请稍候。"), { status: 409 });
+  }
+  if (action.kind === "check") {
+    if (!canCheckLegacyWhitePreview(job) || whitePreviewActive(job)) {
+      throw Object.assign(new Error("请刷新后查看当前白底打样状态。"), { status: 409 });
+    }
+    job.status = "queued";
+    job.job_status = "queued";
+    job.structure_status = "analyzing";
+    job.reclaim_count = 0;
+    job.white_preview_check_pending = true;
+    delete job.job_finished_at;
+    delete job.white_preview_request;
+  } else {
+    const inputs = whitePreviewInputs(job);
+    if (!inputs || inputs.candidate.id !== action.candidateId
+      || !inputs.candidate.faces.some(face => face.id === action.frontFaceId)) {
+      throw Object.assign(new Error("白底候选或稿件已变化，请刷新后重试。"), { status: 409 });
+    }
+    const previous = job.white_preview_request;
+    if (previous?.status !== "failed" && previous?.candidate_id === action.candidateId
+      && previous.front_face_id === action.frontFaceId) return job;
+    if (whitePreviewActive(job)) {
+      throw Object.assign(new Error("白底图正在生成，请稍候。"), { status: 409 });
+    }
+    job.white_preview_request = {
+      status: "queued", id: randomBytes(16).toString("hex"), created_at: nowIso(),
+      candidate_id: action.candidateId, front_face_id: action.frontFaceId,
+    };
+  }
+  saveMockup(job);
+  tryStart();
+  return loadMockup(id) ?? job;
+}
+
+function claimWhitePreview(job: MockupJob): void {
+  const request = job.white_preview_request;
+  if (request?.status !== "queued") return;
+  const inputs = whitePreviewInputs(job);
+  const blender = findBlender();
+  if (!inputs || inputs.candidate.id !== request.candidate_id || !blender) {
+    job.white_preview_request = { ...request, status: "failed",
+      error: blender ? "白底候选或稿件已变化，请刷新后重试。" : "找不到 Blender，无法生成白底图。" };
+    saveMockup(job);
+    queueMicrotask(tryStart);
+    return;
+  }
+  try {
+    const directory = whitePreviewDirectory(job.id, request.id);
+    mkdirSync(directory);
+    const manifest = join(directory, "request.json");
+    writeFileSync(manifest, JSON.stringify({
+      candidate_id: request.candidate_id, front_face_id: request.front_face_id,
+      source: inputs.source, resolution: inputs.resolution, artwork: inputs.artwork,
+      profile_id: "packshot-framing-v2", blender_executable: blender,
+    }), { flag: "wx", mode: 0o600 });
+    job.white_preview_request = { ...request, status: "running" };
+    saveMockup(job);
+    live.blender = job.id;
+    void executeWhitePreview(job.id, request.id, manifest);
+  } catch (error) {
+    console.warn("white preview request write failed", { id: job.id, reason: String(error) });
+    job.white_preview_request = { ...request, status: "failed", error: "白底任务暂时无法开始，请重试。" };
+    saveMockup(job);
+    queueMicrotask(tryStart);
+  }
+}
+
+async function executeWhitePreview(jobId: string, requestId: string, manifest: string): Promise<void> {
+  const current = () => {
+    const job = readMockupFromDisk(jobId);
+    const request = job?.white_preview_request;
+    return job && request?.id === requestId && request.status === "running" ? { job, request } : undefined;
+  };
+  try {
+    const run = hooks.runWhitePreview ?? runPackagingWhitePreview;
+    const result = await run(manifest, worker_pid => {
+      const active = current();
+      if (!active) throw new Error("白底任务已失效。");
+      active.job.white_preview_request = { ...active.request, worker_pid };
+      saveMockup(active.job);
+    });
+    const active = current();
+    if (!active) return;
+    const { worker_pid: _pid, ...request } = active.request;
+    const proof = lastJson(result.stdout)?.white_preview;
+    const inputs = whitePreviewInputs(active.job);
+    const valid = result.code === 0 && !result.timedOut && inputs?.candidate.id === request.candidate_id
+      && proof && typeof proof === "object" && "schema" in proof && proof.schema === "packaging-white-preview/1"
+      && "candidate_id" in proof && proof.candidate_id === request.candidate_id
+      && "front_face_id" in proof && proof.front_face_id === request.front_face_id
+      && whitePreviewPairReady(active.job, request.id);
+    if (!valid) {
+      logCliFailure(`mockup ${jobId} white preview`, cliFailure(result.stderr));
+    }
+    active.job.white_preview_request = valid
+      ? { ...request, status: "ready" }
+      : { ...request, status: "failed", error: result.timedOut ? "白底图生成超时，请重试。" : "白底图生成失败，请重试。" };
+    saveMockup(active.job);
+  } catch (error) {
+    console.warn("white preview worker failed", { id: jobId, reason: String(error) });
+    const active = current();
+    if (active) {
+      const { worker_pid: _pid, ...request } = active.request;
+      active.job.white_preview_request = { ...request, status: "failed", error: "白底图生成失败，请重试。" };
+      saveMockup(active.job);
+    }
+  } finally {
+    if (live.blender === jobId) live.blender = null;
+    tryStart();
+  }
+}
+
+let whitePreviewRecoveryFence: string | undefined;
+
+type WhitePreviewClaim = { status: "cancelled" } | { status: "running"; pid: number };
+
+function claimWhitePreviewRecovery(jobId: string, requestId: string): WhitePreviewClaim | undefined {
+  const dir = whitePreviewDirectory(jobId, requestId);
+  const claim = join(dir, "worker-claim.json");
+  const staged = join(dir, `.recovery-${randomBytes(16).toString("hex")}.json`);
+  try {
+    writeFileSync(staged, JSON.stringify({ status: "cancelled" }), { flag: "wx", mode: 0o600 });
+    try {
+      linkSync(staged, claim);
+      return { status: "cancelled" };
+    } catch (error) {
+      if (!(error instanceof Error) || !("code" in error) || error.code !== "EEXIST") throw error;
+    }
+    const path = mockupContainedRegularPath(jobId, claim);
+    if (!path || lstatSync(path).size > 128) return;
+    const value: unknown = JSON.parse(readFileSync(path, "utf8"));
+    if (!value || typeof value !== "object" || !("status" in value)) return;
+    if (value.status === "cancelled") return { status: "cancelled" };
+    if (value.status === "running" && "pid" in value && typeof value.pid === "number"
+      && Number.isSafeInteger(value.pid) && value.pid > 0) return { status: "running", pid: value.pid };
+  } catch { return; }
+  finally { rmSync(staged, { force: true }); }
+}
+
+function releaseWhitePreviewWorker(pid: number, identity: WorkerProcessIdentity): boolean {
+  try {
+    const state = (hooks.inspectWorker || inspectWorkerProcess)(pid, identity);
+    if (state === "missing" || state === "other") return true;
+    return state === "owned" && clearPersistedWorker(pid, identity);
+  } catch { return false; }
+}
+
+function recoverWhitePreview(job: MockupJob): void {
+  const request = job.white_preview_request;
+  if (request?.status !== "running") return;
+  const claim = claimWhitePreviewRecovery(job.id, request.id);
+  const identity = { kind: "white_preview" as const, id: job.id, executionId: request.id };
+  if (!claim || (claim.status === "running" && !releaseWhitePreviewWorker(claim.pid, identity))) {
+    whitePreviewRecoveryFence = job.id;
+    live.blender = job.id;
+    return;
+  }
+  const { worker_pid: _pid, ...requestFields } = request;
+  job.white_preview_request = { ...requestFields, status: "failed", error: "白底图生成中断，请重试。" };
+  saveMockup(job);
 }
 
 export async function repairMockupPrintFaces(id: string, viewer: Viewer): Promise<MockupJob> {
@@ -2790,7 +2982,11 @@ export function reclaimOnBoot(): void {
   live.blender = null;
   live.illustrator = null;
   for (const task of loadTasksForRecovery()) reclaimTask(task);
-  for (const job of loadAllMockups()) reclaimMockup(job);
+  whitePreviewRecoveryFence = undefined;
+  for (const job of loadAllMockups()) {
+    reclaimMockup(job);
+    recoverWhitePreview(job);
+  }
   recoverPrintFaceRepairsOnBoot();
   recoverUnfoldedPrintsOnBoot();
   recoverNativeRequests();
@@ -2870,6 +3066,16 @@ function ensureIllustratorBusyPoll(): void {
     try {
       recoverNativeTextFences();
       recoverUnfoldedNativeFences();
+      if (whitePreviewRecoveryFence) {
+        const id = whitePreviewRecoveryFence;
+        whitePreviewRecoveryFence = undefined;
+        const job = loadMockup(id);
+        if (job) recoverWhitePreview(job);
+        if (!whitePreviewRecoveryFence) {
+          if (live.blender === id) live.blender = null;
+          tryStart();
+        }
+      }
       const busy = illustratorSlotBusy();
       if (illustratorBusyPollWasBusy && !busy && !live.illustrator) {
         for (const job of loadAllMockups()) {
@@ -2939,6 +3145,7 @@ export function tryStart(): void {
         continue;
       }
       if (next.kind === "print_faces") claimPrintFaceRepair(next.job);
+      else if (next.kind === "white_preview") claimWhitePreview(next.job);
       else if (next.kind === "unfolded") claimUnfoldedPublish(next.job);
       else claimMockup(next.job);
       break;
@@ -3010,7 +3217,7 @@ function oldestMockupQueued(): MockupJob | undefined {
     .sort((a, b) => a.created_at.localeCompare(b.created_at))[0];
 }
 
-type BlenderWaiter = { kind: "pipeline" | "generation" | "print_faces" | "unfolded"; job: MockupJob; at: string };
+type BlenderWaiter = { kind: "pipeline" | "generation" | "print_faces" | "unfolded" | "white_preview"; job: MockupJob; at: string };
 
 function oldestBlenderWaiter(): BlenderWaiter | undefined {
   const waiters: BlenderWaiter[] = [];
@@ -3028,6 +3235,9 @@ function oldestBlenderWaiter(): BlenderWaiter | undefined {
     }
   }
   for (const job of loadAllMockups()) {
+    if (job.white_preview_request?.status === "queued") {
+      waiters.push({ kind: "white_preview", job, at: job.white_preview_request.created_at });
+    }
     if (job.status === "done" && job.print_faces_request?.status === "queued") {
       waiters.push({ kind: "print_faces", job, at: job.print_faces_request.created_at });
     }
@@ -3162,6 +3372,7 @@ async function runStructure(id: string, startedAt: string): Promise<void> {
   let result: RunPythonResult;
   try {
     result = await run(manifest, {
+      reuseLegacyWhitePreview: job.white_preview_check_pending === true && hasLegacyWhitePreviewFiles(job),
       onSpawn: (pid) => {
         const current = loadMockup(id);
         if (!current || current.job_started_at !== startedAt) return;
@@ -3203,6 +3414,7 @@ function finishStructure(id: string, startedAt: string, result: RunPythonResult)
   if (live.illustrator === id) live.illustrator = null;
   delete job.job_pid;
   delete job.structure_input_retry_started_at;
+  delete job.white_preview_check_pending;
   job.job_finished_at = nowIso();
   if (result.timedOut) {
     markMockupFailed(job, "这一单结构识别超时，请稍后重试");

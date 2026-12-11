@@ -1,6 +1,6 @@
 import { cleanupStaleGlbWebpTemps } from "./glbWebp.js";
 import { ifNoneMatchSatisfied } from "./httpValidators.js";
-import { compactStudioCard, isStudioCard } from "./studioStillDelivery.js";
+import { compactStudioCard, isStudioCard, whitePreviewPng } from "./studioStillDelivery.js";
 import { listStudioDownloads, openStudioDownload, startStudioDownload, StudioDownloadError } from "./studioDownloads.js";
 import { studioDownloadFileResponse } from "./studioDownloadResponse.js";
 import { cleanupGlbWebpVariantsOnBoot, glbWebpVariantEnabled, glbVersionOf, openGlbForServe, openGlbOriginalForServe } from "./glbWebpVariant.js";
@@ -59,6 +59,7 @@ import {
   renderGenerationView,
   repairMockupPrintFaces,
   requestUnfoldedPrint,
+  requestWhitePreview,
   retryMockup,
 } from "./jobs.js";
 import {
@@ -109,6 +110,8 @@ import {
   isWhiteFile,
   mockupFileBrokenMessage,
   mockupStructureArtworkPreviewPath,
+  mockupOwner,
+  whitePreviewDownload,
   listJobs,
   publicMockup,
   publicMockupSummary,
@@ -186,6 +189,7 @@ import {
   newTid,
   nowIso,
   saveTask,
+  canAccessOwner,
   viewerFromSession,
 } from "./tasks.js";
 
@@ -194,7 +198,7 @@ type NodeBindings = HttpBindings | Http2Bindings;
 type Env = { Bindings: NodeBindings; Variables: { session: Session; uploadTrace?: UploadTrace } };
 
 const app = new Hono<Env>();
-const VERSION = "0.31.1.51";
+const VERSION = "0.31.1.52";
 
 const STRUCTURE_INPUT_BODY_BYTES = 16 * 1024;
 
@@ -260,8 +264,11 @@ function need(
 }
 
 function publishMockup(job: Parameters<typeof publicMockup>[0], s: Session) {
-  return {...publicMockup(job, { structureDesk: s.role === "admin", admin: s.role === "admin" }),
-    ...renderGenerationView(job,viewerFromSession(s),hasPerm(s.role,"create"))};
+  const viewer = viewerFromSession(s);
+  const view = publicMockup(job, { structureDesk: s.role === "admin", admin: s.role === "admin" });
+  return { ...view, ...renderGenerationView(job, viewer, hasPerm(s.role, "create")),
+    can_request_white_preview: view.white_preview ? hasPerm(s.role, "confirm_structure") && canAccessOwner(mockupOwner(job), viewer) : undefined,
+  };
 }
 
 function generationHttpError(c: Context, error: unknown): Response {
@@ -1765,6 +1772,52 @@ app.get("/api/mockups/:id/studio-downloads/:exportId/file", (c) => {
   const { job, owner } = studioDownloadContext(c, c.req.param("id"));
   try { return studioDownloadFileResponse(c.req.raw, openStudioDownload(job.id, owner, c.req.param("exportId"))); }
   catch (error) { return studioDownloadHttpError(c, error); }
+});
+
+app.post("/api/mockups/:id/white-preview", bodyLimit({ maxSize: 1024 }), async (c) => {
+  const session = need(c, "confirm_structure", "当前账号不能确认白底图正面");
+  const id = assertTid(c.req.param("id"));
+  const body: unknown = await c.req.json().catch(() => null);
+  if (!body || typeof body !== "object" || !("kind" in body)) {
+    throw new HTTPException(400, { message: "白底图操作无效。" });
+  }
+  const viewer = viewerFromSession(session);
+  if (body.kind === "check") {
+    return c.json(publishMockup(requestWhitePreview(id, viewer, { kind: "check" }), session));
+  }
+  if (body.kind !== "render" || !("candidate_id" in body) || typeof body.candidate_id !== "string"
+    || !/^[a-f0-9]{64}$/.test(body.candidate_id) || !("front_face_id" in body)
+    || typeof body.front_face_id !== "string" || !/^rect-face-[a-f0-9]{16}$/.test(body.front_face_id)) {
+    throw new HTTPException(400, { message: "请从当前原稿选择白底图正面。" });
+  }
+  const action = { kind: "render" as const, candidateId: body.candidate_id, frontFaceId: body.front_face_id };
+  return c.json(publishMockup(requestWhitePreview(id, viewer, action), session));
+});
+
+app.get("/api/mockups/:id/white-preview/:requestId/:shot", async (c) => {
+  need(c, "read");
+  const job = getJob(assertTid(c.req.param("id")));
+  const { requestId, shot } = c.req.param();
+  if (!job || !/^[a-f0-9]{32}$/.test(requestId) || (shot !== "front" && shot !== "back")) {
+    throw new HTTPException(404, { message: "没有这张白底图。" });
+  }
+  const path = whitePreviewDownload(job, requestId, shot);
+  if (!path) throw new HTTPException(404, { message: "当前版本没有这张白底图。" });
+  const bytes = await whitePreviewPng(path);
+  const current = getJob(job.id);
+  if (!current || whitePreviewDownload(current, requestId, shot) !== path) {
+    throw new HTTPException(409, { message: "当前白底图已变化，请刷新后重试。" });
+  }
+  const disposition = c.req.query("download") === "1" ? "attachment" : "inline";
+  return new Response(Uint8Array.from(bytes), {
+    headers: {
+      "Content-Type": "image/png",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Disposition": `${disposition}; filename="${job.id.slice(0, 8)}-${shot}-white.png"`,
+      "Content-Length": String(bytes.length),
+      "Cache-Control": "private, no-store",
+    },
+  });
 });
 
 app.get("/api/mockups/:id/files/:key", async (c) => {

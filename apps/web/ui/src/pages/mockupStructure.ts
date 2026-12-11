@@ -1,4 +1,4 @@
-import { ApiError, type MockupJob, type MockupStructureConfirmation } from "../api";
+import { ApiError, type MockupJob, type MockupStructureConfirmation, type WhitePreviewCandidate, type WhitePreviewRenderInput } from "../api";
 import { customerCopy } from "./customerCopy";
 
 export type StructureNetProposal = NonNullable<MockupJob["structure_preview"]>["net_proposals"][number];
@@ -264,7 +264,7 @@ type FrontFace = {
   id: string;
   outline: string | null;
   center: readonly [number, number];
-  choice?: { label: string; actionLabel: string; confirmation: MockupStructureConfirmation | null };
+  choice?: { label: string; actionLabel: string; confirmation: MockupStructureConfirmation | { white_preview: WhitePreviewRenderInput } | null };
 };
 
 export type FrontConfirmationMap = {
@@ -328,6 +328,36 @@ export function flatPouchFrontMap(preview: NonNullable<MockupJob["flat_pouch_pre
         outline: structurePolygonPoints(face),
         center: [sumX / face.points_mm.length, sumY / face.points_mm.length],
         choice: { label, actionLabel: `选择${label}作为正面`, confirmation: { flat_face: face.id } },
+      };
+    }),
+  };
+}
+
+
+export function whitePreviewFrontMap(preview: WhitePreviewCandidate): FrontConfirmationMap {
+  const top = { id: "top", points_mm: preview.top_points_mm };
+  const visibleFaces = [...preview.faces, top];
+  const points = visibleFaces.flatMap((face) => face.points_mm);
+  const xs = points.map(([x]) => x);
+  const ys = points.map(([, y]) => y);
+  const viewBox = centeredFrontViewBox(
+    paddedArtworkBounds(Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)),
+    preview.page_size_mm,
+  );
+  return {
+    viewBox,
+    faces: visibleFaces.map((face, index) => {
+      const label = `${String.fromCharCode(65 + index)} 面`;
+      const [sumX, sumY] = face.points_mm.reduce(([x, y], [pointX, pointY]) => [x + pointX, y + pointY], [0, 0]);
+      return {
+        id: face.id,
+        outline: structurePolygonPoints(face),
+        center: [sumX / face.points_mm.length, sumY / face.points_mm.length],
+        choice: face === top ? undefined : {
+          label,
+          actionLabel: `选择 ${label}作为产品正面`,
+          confirmation: { white_preview: { kind: "render", candidate_id: preview.candidate_id, front_face_id: face.id } },
+        },
       };
     }),
   };

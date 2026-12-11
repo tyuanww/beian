@@ -20,6 +20,8 @@
 
 打样中和打样失败可重试，用机上已有稿再排，不必重传；先确认旧 worker 已退出；仍运行时遵守 [结构与宿主合同](packaging-structure.md) 的 Illustrator 禁杀阶段，无法安全退出就 409。已出图缺印刷面走 `POST /api/mockups/:id/print-faces`（V2 `render_face_assets`，不跑 pipeline/Blender，status 仍 done；持久入队立即返回 202，页面轮询补面子状态，失败可重试，刷新或离页不取消作业）；不要对 done 打 retry。下载提示走 `mockupHud.ts`（不挡点击）；GLB 全屏走 `mockupFullscreen.ts`。等待圆盘是 `WaitLoader`（对照中 / 对红中 / 打样中，不要英文 Generating）。结构导出阶段 WaitCard / `liveJobLine` 只写「打开稿件 / 盘点图层 / 保存印刷 PDF」等中文阶段，没有 `job_eta_s` 就不要编造 120 秒或 4 分钟。
 
+插扣底白底图在原单详情显示。正面和反面各用一张 3000 × 3600 的产品 PNG 由服务端按默认白底档合成。详情与下载沿用同一组图像。路由 `GET /api/mockups/:id/white-preview/:requestId/:shot` 仅返回当前请求的 `front` 或 `back`，`?download=1` 返回附件。每次读取核对当前源稿、印刷 PDF、候选及请求。白底图就绪后，详情继续提示底片叠放待确认。此请求只产出两张静帧，GLB、六面、PPT 和净版各按完整结构合同开放。
+
 ## 导出与 PPT 规则
 
 - 出图资产已确认时可提前点击下载。页面显示准备状态，文件就绪后交给浏览器下载。服务端接收请求后，关页也会继续准备。同一账号回来时先恢复记录，再由用户点击下载或重试。「成片下载记录」保留其他版本、背景和灯光的选择。浏览器显示文件传输进度并处理续传。

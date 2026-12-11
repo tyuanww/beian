@@ -13,8 +13,6 @@
     {"tool":"knip","kind":"exports","path":"apps/web/server/src/billing.ts","symbol":"writeLedgerForTest","line":466,"confidence":100},
     {"tool":"knip","kind":"exports","path":"apps/web/server/src/config.ts","symbol":"WEB_ROOT","line":8,"confidence":100},
     {"tool":"knip","kind":"exports","path":"apps/web/server/src/illustratorAgent.ts","symbol":"ILLUSTRATOR_AGENT_SCRIPT","line":10,"confidence":100},
-    {"tool":"knip","kind":"exports","path":"apps/web/server/src/mockup.ts","symbol":"findBlender","line":106,"confidence":100},
-    {"tool":"knip","kind":"exports","path":"apps/web/server/src/mockup.ts","symbol":"mockupOwner","line":151,"confidence":100},
     {"tool":"knip","kind":"exports","path":"apps/web/server/src/releaseAdmission.ts","symbol":"RELEASE_DRAIN_LEASE_MS","line":7,"confidence":100},
     {"tool":"knip","kind":"exports","path":"apps/web/server/src/settings.ts","symbol":"CATALOG","line":29,"confidence":100},
     {"tool":"knip","kind":"exports","path":"apps/web/server/src/settings.ts","symbol":"applyToEnv","line":285,"confidence":100},

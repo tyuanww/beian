@@ -85,6 +85,7 @@ class ResolutionResult:
     topology: dict[str, Any] | None = None
     cache_hit: bool = False
     flat_pouch: tuple[FlatFace, ...] = ()
+    white_preview_geometry: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {"status": self.status, "cache_hit": self.cache_hit}
@@ -721,6 +722,7 @@ def resolve_structure_payload(
                 code=error.code,
                 message=str(error),
                 structure=structure,
+                white_preview_geometry=error.details.get("white_preview_geometry"),
             )
         diagnostics = dict(proposal.get("proposal_diagnostics") or {})
         proposal_topology = {

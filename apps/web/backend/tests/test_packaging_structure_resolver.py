@@ -204,6 +204,41 @@ def test_stroke_proposal_reports_complete_snap_lock_without_publishing_a_net():
         assert not (result.topology or {}).get("net_proposals")
 
 
+def test_white_preview_requires_one_net_and_an_uninterrupted_body():
+    from copy import deepcopy
+
+    payload = snap_lock_stroke_payload()
+    result = resolve_structure_payload(payload)
+    assert result.white_preview_geometry is not None
+    assert len(result.white_preview_geometry["body"]) == 4
+    assert result.white_preview_geometry["cap_body_id"] in {face["id"] for face in result.white_preview_geometry["body"]}
+    assert "resolved" not in result.as_dict()
+
+    double = deepcopy(payload)
+    for vertex in payload["vertices"]:
+        double["vertices"].append({**vertex, "id": "copy-" + vertex["id"], "x": vertex["x"] + 300})
+    for edge in payload["edges"]:
+        double["edges"].append({
+            **edge, "id": "copy-" + edge["id"],
+            "start": "copy-" + edge["start"], "end": "copy-" + edge["end"],
+        })
+    double["source"]["page_size"][0] += 300
+    ambiguous = resolve_structure_payload(double)
+    assert ambiguous.code == "structure_snap_lock_fold_order_required"
+    assert ambiguous.white_preview_geometry is None
+    assert ambiguous.resolved is None
+
+    for name, x, y in [("inside-left", 30, 83), ("inside-right", 55, 83)]:
+        payload["vertices"].append({"id": name, "x": x, "y": y})
+    payload["edges"].append({
+        "id": "inside-body-cut", "start": "inside-left", "end": "inside-right",
+        "assignment": "cut", "source_refs": ["synthetic:inside-body-cut"],
+    })
+    interrupted = resolve_structure_payload(payload)
+    assert interrupted.code == "structure_snap_lock_fold_order_required"
+    assert interrupted.white_preview_geometry is None
+
+
 def test_stroke_proposal_keeps_incomplete_or_unnotched_snap_lock_as_missing():
     for variant in ({"shortened": True}, {"notched": False}, {"missing_side": True}, {"detached": True}):
         result = resolve_structure_payload(snap_lock_stroke_payload(**variant))
@@ -217,6 +252,7 @@ def test_stroke_proposal_reports_verified_snap_lock_with_short_opposite_cap():
     assert result.status == "unsupported"
     assert result.resolved is None
     assert not (result.topology or {}).get("net_proposals")
+    assert result.white_preview_geometry is None
 
 
 def test_stroke_proposal_reports_fold_order_for_two_snap_lock_ends():
@@ -224,6 +260,7 @@ def test_stroke_proposal_reports_fold_order_for_two_snap_lock_ends():
     assert result.code == "structure_snap_lock_fold_order_required"
     assert result.status == "unsupported"
     assert result.resolved is None
+    assert result.white_preview_geometry is None
 
 
 def test_resolver_builds_explicit_dimensions_and_six_faces():

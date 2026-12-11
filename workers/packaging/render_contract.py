@@ -1767,6 +1767,15 @@ def _resolve_render_spec_with_registry(
     output_request: Mapping[str, Any] | None,
     registry: Mapping[str, Any],
 ) -> dict[str, Any]:
+    return _render_profile_spec(_normalize_structure_job(structure_job), profile_id, output_request, registry)
+
+
+def _render_profile_spec(
+    geometry_identity: tuple[str, dict[str, float], str],
+    profile_id: str,
+    output_request: Mapping[str, Any] | None,
+    registry: Mapping[str, Any],
+) -> dict[str, Any]:
     normalized_profile_id = _identifier(profile_id, "profile_id")
     profile = registry["profiles"].get(normalized_profile_id)
     if profile is None:
@@ -1775,7 +1784,7 @@ def _resolve_render_spec_with_registry(
             "渲染 profile 未登记",
             profile_id=normalized_profile_id,
         )
-    family, dimensions, structure_hash = _normalize_structure_job(structure_job)
+    family, dimensions, structure_hash = geometry_identity
     geometry_profile = profile["geometry"].get(family)
     if geometry_profile is None:
         _fail(
@@ -1821,6 +1830,17 @@ def _resolve_render_spec_with_registry(
     }
     spec["render_contract_hash"] = render_contract_sha256(spec)
     return _validate_render_spec_with_registry(spec, registry)
+
+
+def white_preview_render_plan(
+    dimensions_mm: Mapping[str, Any], candidate_id: str, profile_id: str,
+) -> dict[str, Any]:
+    identity = (
+        "rectangular_carton_v1",
+        _normalize_dimensions(dimensions_mm, "white_preview.dimensions_mm"),
+        _hash_identity(f"sha256:{candidate_id}", "white_preview.id"),
+    )
+    return _plan_from_spec(_render_profile_spec(identity, profile_id, None, load_profile_registry()))
 
 
 def resolve_render_spec(

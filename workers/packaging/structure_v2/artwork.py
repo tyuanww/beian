@@ -414,6 +414,16 @@ def render_flat_pouch_faces(
     return sizes
 
 
+def render_white_preview_faces(
+    artwork_pdf: Path, mapping: Mapping[str, Any], output_dir: Path, **sampling: Any,
+) -> dict[str, list[int]]:
+    return _render_face_assets(
+        artwork_pdf, mapping, output_dir,
+        role_sizes={role: keys for role, keys in ROLE_SIZE_KEYS.items() if role != "bottom"},
+        **sampling,
+    )
+
+
 def render_face_assets(
     artwork_pdf: Path | str,
     resolved: Mapping[str, Any],
@@ -430,6 +440,30 @@ def render_face_assets(
 ) -> dict[str, list[int]]:
     if resolved.get("schema") != "resolved-packaging-job/3":
         raise ArtworkMappingError("structure_schema_unsupported", "不是受支持的 ResolvedPackagingJob")
+    return _render_face_assets(
+        artwork_pdf, resolved, output_dir, role_sizes=ROLE_SIZE_KEYS,
+        raster_width_px=raster_width_px, max_raster_pixels=max_raster_pixels,
+        minimum_face_pixels_per_mm=minimum_face_pixels_per_mm, bounds_tolerance_mm=bounds_tolerance_mm,
+        sampling_strategy=sampling_strategy, face_target_pixels_per_mm=face_target_pixels_per_mm,
+        projection=projection, sampling_report=sampling_report,
+    )
+
+
+def _render_face_assets(
+    artwork_pdf: Path | str,
+    resolved: Mapping[str, Any],
+    output_dir: Path | str,
+    *,
+    role_sizes: Mapping[str, tuple[str, str]],
+    raster_width_px: int = 10_000,
+    max_raster_pixels: int = MAX_ARTWORK_RASTER_PIXELS,
+    minimum_face_pixels_per_mm: float = MIN_FACE_TEXTURE_PIXELS_PER_MM,
+    bounds_tolerance_mm: float = 0.2,
+    sampling_strategy: str | None = None,
+    face_target_pixels_per_mm: Mapping[str, float] | None = None,
+    projection: Mapping[str, Any] | None = None,
+    sampling_report: dict[str, Any] | None = None,
+) -> dict[str, list[int]]:
     if isinstance(raster_width_px, bool) or not isinstance(raster_width_px, int) or not 256 <= raster_width_px <= 30_000:
         raise ArtworkMappingError("structure_limit_exceeded", "raster_width_px 必须位于 256–30000")
     if (
@@ -464,7 +498,7 @@ def render_face_assets(
     projection_mode = strategy == "projection-jacobian-v1"
     targets = dict(face_target_pixels_per_mm or {})
     if projection_mode:
-        missing = [role for role in ROLE_SIZE_KEYS if role not in targets]
+        missing = [role for role in role_sizes if role not in targets]
         if missing:
             raise ArtworkMappingError(
                 "structure_limit_exceeded",
@@ -507,7 +541,7 @@ def render_face_assets(
             raster_width_px / page_width_mm,
         )
 
-        for role, keys in ROLE_SIZE_KEYS.items():
+        for role, keys in role_sizes.items():
             face = faces.get(role)
             if not isinstance(face, Mapping):
                 raise ArtworkMappingError("structure_face_mapping_incomplete", f"缺少 {role} 面")

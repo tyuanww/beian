@@ -35,6 +35,7 @@ export type WorkerProcessIdentity = {
 } | { kind: "print_faces"; id: string; executionId: string }
   | { kind: "unfolded_print"; id: string; executionId: string; mode: "publish_existing" | "native_export" }
   | { kind: "native_text"; id: string; executionId: string }
+  | { kind: "white_preview"; id: string; executionId: string }
   | { kind: "render_generation"; id: string; mutationId: string; executionId: string;
   container?: "windows-job-object/1" };
 
@@ -143,9 +144,15 @@ export function workerCommandMatches(commandLine: string, expected: WorkerProces
     const config = String(tokens[script + 1] || "").replace(/\\/g, "/");
     return script >= 0 && config.includes(`/${expected.id}/`) && config.includes(expected.executionId);
   }
+  if (expected.kind === "white_preview") {
+    const script = tokens.findIndex(token => /(^|[\\/])pipeline\.py$/i.test(token));
+    const request = tokens.slice(script + 1, -1).join(" ").replaceAll("\\", "/");
+    return script >= 0 && tokens.at(-1) === "--white-preview"
+      && request.endsWith(`/${expected.id}/.white-preview-${expected.executionId}/request.json`);
+  }
   if (expected.kind === "mockup") {
     const pipeline = tokens.findIndex((token) => /(^|[\\/])pipeline\.py$/i.test(token));
-    if (pipeline < 0) return false;
+    if (pipeline < 0 || tokens.at(-1) === "--white-preview") return false;
     const manifest = String(tokens[pipeline + 1] || "").replace(/\\/g, "/");
     return manifest.split("/").some((part) => part === expected.id);
   }
@@ -544,6 +551,17 @@ export async function runPackaging(
   });
 }
 
+export function runPackagingWhitePreview(
+  requestPath: string, onSpawn: (pid: number) => void,
+): Promise<RunPythonResult> {
+  return runPython({
+    args: ["pipeline.py", requestPath, "--white-preview"],
+    cwd: PACKAGING,
+    timeoutMs: 1_260_000,
+    onSpawn,
+  });
+}
+
 export async function runPackagingBlenderOnly(
   manifestPath: string,
   hooks?: { onStderrLine?: (line: string) => void; onSpawn?: (pid: number) => void },
@@ -559,10 +577,15 @@ export async function runPackagingBlenderOnly(
 
 export async function preflightPackaging(
   manifestPath: string,
-  hooks?: { onStderrLine?: (line: string) => void; onSpawn?: (pid: number) => void },
+  hooks?: {
+    reuseLegacyWhitePreview?: boolean;
+    onStderrLine?: (line: string) => void;
+    onSpawn?: (pid: number) => void;
+  },
 ): Promise<RunPythonResult> {
   return runPython({
-    args: ["pipeline.py", manifestPath, "--workers", "1", "--preflight-only"],
+    args: ["pipeline.py", manifestPath, "--workers", "1", "--preflight-only",
+      ...(hooks?.reuseLegacyWhitePreview ? ["--reuse-legacy-white-preview"] : [])],
     cwd: PACKAGING,
     timeoutMs: 1_260_000,
     onStderrLine: hooks?.onStderrLine,

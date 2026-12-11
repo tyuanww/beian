@@ -66,11 +66,15 @@ function openLegacyFile(job: MockupJob, key: string): Source | null {
   const file = fileOf(job, key);
   if (!file?.path) return null;
   if (!isWhiteFile(key, file.name)) throw stillError(415, "成片源图无效");
-  const fd = openSync(file.path, "r");
+  return openStillPath(file.path, file.name);
+}
+
+function openStillPath(path: string, name: string): Source {
+  const fd = openSync(path, "r");
   try {
     const st = fstatSync(fd);
     if (!st.isFile() || !st.size || st.size > MAX_SOURCE_BYTES) throw stillError(415, "成片源图无效");
-    return { fd, name: file.name, bytes: st.size, identity: statIdentity(st), close: () => closeSync(fd) };
+    return { fd, name, bytes: st.size, identity: statIdentity(st), close: () => closeSync(fd) };
   } catch (error) {
     closeSync(fd);
     throw error;
@@ -186,6 +190,17 @@ export async function studioStillPng(job: MockupJob, selection: Selection, open:
     return { bytes, name: product.name };
   } finally {
     background?.file.close();
+    product.close();
+  }
+}
+
+export async function whitePreviewPng(path: string) {
+  const product = openStillPath(path, "white.png");
+  try {
+    const appearance = { backdrop: "white", productLight: 1, backgroundLight: 1 } satisfies StudioStillAppearance;
+    const key = JSON.stringify(["white-preview", product.identity]);
+    return await stills.get(key, () => composeStudioPng(readSource(product), null, appearance));
+  } finally {
     product.close();
   }
 }

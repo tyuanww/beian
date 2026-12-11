@@ -218,6 +218,16 @@ describe("runPython output bounds", () => {
 });
 
 
+it("white preview worker identity binds the exact job and attempt through spaces in the data directory", () => {
+  const id = "cafe1234beef";
+  const executionId = "f".repeat(32);
+  const request = `/var/Beian temp/${id}/.white-preview-${executionId}/request.json`;
+  const command = `python pipeline.py ${request} --white-preview`;
+  assert.equal(workerCommandMatches(command, { kind: "white_preview", id, executionId }), true);
+  assert.equal(workerCommandMatches(command, { kind: "white_preview", id, executionId: "e".repeat(32) }), false);
+  assert.equal(workerCommandMatches(command, { kind: "mockup", id }), false);
+});
+
 it("print-face worker identity binds job and attempt, and never matches the packaging pipeline", () => {
   const expected = { kind: "print_faces" as const, id: "aa00aa00aa01", executionId: "a".repeat(32) };
   const command = `python repair_print_faces.py --execution-id ${expected.executionId} --job-dir /tmp/${expected.id} --assets /tmp/staging`;
